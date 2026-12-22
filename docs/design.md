@@ -204,7 +204,7 @@ interchangeable engines:
 A short phrase containing neither foreign terms nor names from the context skips
 this stage, so trivial dictation is not delayed by a round trip.
 
-When no engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — a deterministic sentence-case pass runs before delivery (section 7, `[rewrite] sentence_case`). When the text starts with a plain lowercase word (after leading whitespace and opening quotes or brackets), or the text after a sentence terminator (`.`, `?`, `!`, with any closing quotes or brackets and whitespace after it) starts with one, its first letter is uppercased. A leading token that is not a plain word (an interior capital, a digit or a connector, as in `iPhone`, `2nd`, `HTTP/2`, `github.com/foo` or `http://example.com`) is left alone, and no later word in that sentence is raised. A `:` is a connector only when the character directly after it is not whitespace and not an opening, closing or terminator character: `http://example.com`, `tel:+123` and `c:\x` stay one token, while a `:` followed by whitespace or at the end of the text is punctuation and the word ends before it (`hello:` and `hello: world` are capitalized as `Hello:` and `Hello: world`). It also turns a standalone `i` and its contractions (`i've`, `i'll`, `i'm`, `i'd`) into `I`/`I've`; a single-letter `i` inside a flag, path, dotted name or identifier (`-i`, `i/o`, `foo.i`, `i.example.com`, `.i`) is not standalone. Nothing else changes, and `sentence_case = false` delivers the raw transcript. It never touches text an engine returned.
+When no engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — a deterministic sentence-case pass runs before delivery (section 7, `[rewrite] sentence_case`). When the text starts with a plain lowercase word (after leading whitespace and opening quotes or brackets), or the text after a sentence terminator (`.`, `?`, `!`, with any closing quotes or brackets and whitespace after it) starts with one, its first letter is uppercased. A leading token that is not a plain word (an interior capital, a digit or a connector, as in `iPhone`, `2nd`, `HTTP/2`, `github.com/foo` or `http://example.com`) is left alone, and no later word in that sentence is raised. A `:` is a connector only when the character directly after it is not whitespace and not an opening, closing or terminator character: `http://example.com`, `tel:+123` and `c:\x` stay one token, while a `:` followed by whitespace or at the end of the text is punctuation and the word ends before it (`hello:` and `hello: world` are capitalized as `Hello:` and `Hello: world`). It also turns a standalone `i` and its contractions (`i've`, `i'll`, `i'm`, `i'd`) into `I`/`I've`; a single-letter `i` inside a flag, path, dotted name or identifier (`-i`, `i/o`, `foo.i`, `i.example.com`, `.i`) is not standalone. Nothing else changes, and `sentence_case = false` delivers the transcript without this pass. It never touches text an engine returned.
 
 If no engine is available, the transcript is delivered through that pass and the
 user is told once, not on every take.
@@ -213,6 +213,8 @@ user is told once, not on every take.
 
 The text is **inserted** into the pane's input box and not submitted, which allows
 several takes to be stacked and edited before sending. Submitting is opt-in.
+
+Speech engines put whitespace of their own around and between segments, so recognition's answer becomes one line first: control characters and whitespace runs turn into one space, and the ends are trimmed. The repetition check, the rewrite and the take's record all read that cleaned transcript. An inserted text is followed by exactly one space, which keeps two stacked takes apart; a submitted one is not. A take whose text is empty makes no insert or submit call.
 
 A take that was delivered keeps neither its recording nor what the two text
 stages produced, unless `[record] transcripts` says so. A take that ended some
@@ -341,6 +343,8 @@ of which can fall below `min_hold_ms` and be discarded without transcription, so
 the end of what was said disappears. The value is a configuration key rather
 than a constant because the measurement that would settle it, the worst gap
 inside a hold on a loaded machine, is issue #56 and has not been made.
+
+`release_ms` also has to be longer than the desktop's key-repeat delay, the wait between the first press and the first repeat. Below it, that first press ends as a tap of 0 ms, its recording is discarded, and the hold only starts with the first repeat: with a 500 ms delay and `release_ms = 150`, the first half second of speech is lost.
 
 A toggle action remains for long dictation, where holding a key for a minute is
 worse than pressing it twice.
@@ -564,14 +568,14 @@ to 1000 ms when a configuration file asks for less; `overlap_ms` has no floor
 above zero, and zero re-sends none of the committed audio. The preview request's
 2-second bound in the table under "Bounds on outward calls" is not a key.
 
-`[rewrite] sentence_case` defaults to `true`. Whenever no rewrite engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — the transcript goes through the sentence-case pass described in section 4 "Rewrite" before delivery. Text an engine returned is delivered exactly as returned and is never changed by this key. Setting it to `false` delivers the raw transcript in every one of those cases. An unavailable engine is told once, not on every take; its notice says the transcript is delivered without the engine's rewrite.
+`[rewrite] sentence_case` defaults to `true`. Whenever no rewrite engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — the transcript goes through the sentence-case pass described in section 4 "Rewrite" before delivery. Text an engine returned is never changed by this key. Setting it to `false` delivers the transcript without that pass in every one of those cases. An unavailable engine is told once, not on every take; its notice says the transcript is delivered without the engine's rewrite.
 
 `[record] transcripts` is off, and with it off a take leaves nothing behind, with
 one exception: a take whose transcript is one phrase repeated keeps its recording
 (section 4, "Delivery"). Otherwise its recording is removed once the text has been
 delivered, and no transcript is written anywhere. Switched on, each finished take keeps its recording and writes
 one file beside it — `<state>/takes/<the take's name>.json`, the same name the
-recording already has — holding the transcript recognition returned, the text the
+recording already has — holding the cleaned transcript (section 4, "Delivery"), the text the
 rewrite returned, and which of five things the rewrite did: ran, was switched off,
 was skipped as a plain phrase, was unavailable, or was called and failed.
 
