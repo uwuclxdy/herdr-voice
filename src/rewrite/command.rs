@@ -10,6 +10,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::outward::{self, RunError};
+use crate::preview::sanitize::sanitize;
 
 /// Replace the placeholders, and append the transcript when the list never
 /// asks for it — so a program that simply takes text still works. `{bias}`
@@ -160,7 +161,7 @@ impl CommandEngine {
         }
 
         let rewritten = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if rewritten.is_empty() {
+        if sanitize(&rewritten).is_empty() {
             return Err(CommandError::Silent {
                 program: program.clone(),
             });
