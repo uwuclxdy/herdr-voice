@@ -206,7 +206,18 @@ this stage, so trivial dictation is not delayed by a round trip.
 
 When no engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — a deterministic sentence-case pass runs before delivery (section 7, `[rewrite] sentence_case`). When the text starts with a plain lowercase word (after leading whitespace and opening quotes or brackets), or the text after a sentence terminator (`.`, `?`, `!`, with any closing quotes or brackets and whitespace after it) starts with one, its first letter is uppercased. A leading token that is not a plain word (an interior capital, a digit or a connector, as in `iPhone`, `2nd`, `HTTP/2`, `github.com/foo` or `http://example.com`) is left alone, and no later word in that sentence is raised. A `:` is a connector only when the character directly after it is not whitespace and not an opening, closing or terminator character: `http://example.com`, `tel:+123` and `c:\x` stay one token, while a `:` followed by whitespace or at the end of the text is punctuation and the word ends before it (`hello:` and `hello: world` are capitalized as `Hello:` and `Hello: world`). It also turns a standalone `i` and its contractions (`i've`, `i'll`, `i'm`, `i'd`) into `I`/`I've`; a single-letter `i` inside a flag, path, dotted name or identifier (`-i`, `i/o`, `foo.i`, `i.example.com`, `.i`) is not standalone. Nothing else changes, and `sentence_case = false` delivers the transcript without this pass. It never touches text an engine returned.
 
-If no engine is available, the transcript is delivered through that pass and the
+With `[rewrite] spoken_quotes = true` a second deterministic pass runs in the same cases, before the sentence-case pass and independently of it. It turns spoken quote commands into one pair of plain `"` marks and removes the command words together with the commas, colons and terminators whisper sticks to them: `as, quote, "Hello, meow," unquote.` is delivered as `as, "Hello, meow".`
+
+| Transcript | What the pass does |
+|---|---|
+| `quote ... unquote`, `quote ... end quote` | converts; the `quote` nearest to the closing word opens the quotation |
+| `quote ... quote` | converts only when whisper put its own marks around the middle part, because two ordinary uses of "quote" would otherwise swallow the text between them |
+| `unquote` directly after a closing `"` | deletes the word |
+| `quote unquote`, `"quote"`, `quote's`, `back-end quote`, `in quotes` | nothing |
+
+The command words are English, whole words in any letter case. A sentence that really holds both words, such as `replace quote with unquote`, is converted too, which is why the key is off by default. The live preview keeps showing the command words, and the take's record keeps the raw transcript. Text an engine returned is never touched.
+
+If no engine is available, the transcript is delivered through these passes and the
 user is told once, not on every take.
 
 ### Delivery
@@ -283,7 +294,7 @@ becomes a message and not a thread that never returns.
 | `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
 | `herdr pane read`, before recognition, and when verifying a kept preview (erase, dictate, or a new hold's first update) | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line. A kept preview whose read fails is left in place and one journal line says so |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
-| the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the sentence-case pass when `[rewrite] sentence_case` is on) and the failure is told once |
+| the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the spoken-quote and sentence-case passes, each when its `[rewrite]` key is on) and the failure is told once |
 | the preview request, while a hold records | 2 seconds | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
 | `herdr pane send-keys`, the preview's backspaces and the final erase included, and `pane send-text` while a hold previews | 10 seconds each | The failed live preview call is journaled once per take and the take goes on; a kept preview's erase failure is journaled for the action with the next step; the box keeps what the calls that succeeded sent, and the final erase removes only that |
 
@@ -505,6 +516,7 @@ skip_if_plain = true
 thinking = true           # http only; false sends "reasoning_effort": "none" so a
                           # reasoning model answers at once
 sentence_case = true      # sentence-case text no rewrite engine returned
+spoken_quotes = false     # turn spoken "quote ... unquote" into quotation marks
 prompt_file = ""
 
 [context]
@@ -569,6 +581,8 @@ above zero, and zero re-sends none of the committed audio. The preview request's
 2-second bound in the table under "Bounds on outward calls" is not a key.
 
 `[rewrite] sentence_case` defaults to `true`. Whenever no rewrite engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — the transcript goes through the sentence-case pass described in section 4 "Rewrite" before delivery. Text an engine returned is never changed by this key. Setting it to `false` delivers the transcript without that pass in every one of those cases. An unavailable engine is told once, not on every take; its notice says the transcript is delivered without the engine's rewrite.
+
+`[rewrite] spoken_quotes` defaults to `false`. Switched on, the transcript goes through the spoken-quote pass described in section 4 "Rewrite" in the same cases, before the sentence-case pass and whether or not that pass is on.
 
 `[record] transcripts` is off, and with it off a take leaves nothing behind, with
 one exception: a take whose transcript is one phrase repeated keeps its recording
