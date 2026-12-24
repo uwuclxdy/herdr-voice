@@ -265,6 +265,9 @@ impl Default for Ptt {
 #[serde(default)]
 pub struct Delivery {
     pub submit: bool,
+    /// Wrap the delivered text in `<stt>` tags so the model knows it came from
+    /// speech recognition. Off by default.
+    pub stt_tags: bool,
 }
 
 /// The live preview: while a key is held, the uncommitted tail of the
@@ -608,6 +611,7 @@ mod tests {
         let defaults = Config::default();
         assert!(defaults.ui.toasts);
         assert!(!defaults.delivery.submit);
+        assert!(!defaults.delivery.stt_tags);
     }
 
     #[test]
@@ -617,6 +621,25 @@ mod tests {
         let loaded = load(Some(&directory));
         assert!(loaded.config.ui.toasts);
         assert!(!loaded.config.delivery.submit);
+        assert!(!loaded.config.delivery.stt_tags);
+    }
+
+    #[test]
+    fn stt_tags_is_read_from_the_file() {
+        let directory = scratch("stt-tags-on");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[delivery]\nstt_tags = true\n",
+        )
+        .unwrap();
+        assert!(load(Some(&directory)).config.delivery.stt_tags);
+        let directory = scratch("stt-tags-off");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[delivery]\nstt_tags = false\n",
+        )
+        .unwrap();
+        assert!(!load(Some(&directory)).config.delivery.stt_tags);
     }
 
     #[test]
