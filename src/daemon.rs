@@ -655,27 +655,23 @@ fn toggle_refusal(state: &crate::ptt::HoldState) -> Option<String> {
 
 /// Refusal of `dictate` while a toggle recording runs.
 fn toggle_recording_refusal(target: &str) -> String {
-    // PLACEHOLDER(copy)
     format!("recording for {target}: press the push-to-talk key again to finish it")
 }
 
 /// Refusal of a press, `dictate` or `cancel` while the last take is still in
 /// its pipeline.
 fn toggle_pipeline_refusal(target: &str) -> String {
-    // PLACEHOLDER(copy)
-    format!("the take recorded for {target} is still being transcribed; wait for it to land")
+    format!("the take recorded for {target} is still being transcribed")
 }
 
 /// Refusal of a press or `dictate` while a cancelled toggle recording has not
 /// been cleaned up yet.
 fn toggle_cancelling_refusal(target: &str) -> String {
-    // PLACEHOLDER(copy)
     format!("the recording for {target} is still being cancelled; try again in a moment")
 }
 
 /// Refusal of a toggle press while a `dictate` recording is already running.
 fn toggle_already_running_refusal() -> String {
-    // PLACEHOLDER(copy)
     "a take is already recording for another action; end it with `herdr-voice dictate` first"
         .to_string()
 }
@@ -2580,7 +2576,6 @@ fn unreadable_repeat_line(target: &str, why: &str) -> String {
 /// A repeat whose context could not be read, while a toggle recording runs.
 /// Journal only, as `unreadable_repeat_line`.
 fn toggle_unreadable_repeat_line(target: &str, why: &str) -> String {
-    // PLACEHOLDER(copy)
     format!("ptt {target}: a repeat could not be read ({why}); the recording continues")
 }
 
@@ -2594,7 +2589,6 @@ fn released_line(target: &str, held_ms: u64, pokes: u32) -> String {
 /// Written when a second press ends a toggle recording. Journal only, the same
 /// as `released_line`.
 fn toggle_ended_line(target: &str, held_ms: u64) -> String {
-    // PLACEHOLDER(copy)
     format!("ptt {target}: ended by a second press after {held_ms} ms")
 }
 
@@ -2654,7 +2648,6 @@ fn shutdown_lost_line(target: &str, why: &str) -> String {
 /// transcribed and not delivered — nobody is there to receive it — so the path
 /// is what makes it recoverable by hand.
 fn toggle_kept_on_shutdown_line(target: &str, path: &str) -> String {
-    // PLACEHOLDER(copy)
     format!(
         "ptt {target}: the daemon stopped during the recording; it is kept at {}",
         path.replace('\n', " ")
@@ -2664,7 +2657,6 @@ fn toggle_kept_on_shutdown_line(target: &str, path: &str) -> String {
 /// Written when the daemon stopped during a toggle recording and the take
 /// could not even be kept — the recorder refused it.
 fn toggle_shutdown_lost_line(target: &str, why: &str) -> String {
-    // PLACEHOLDER(copy)
     format!(
         "ptt {target}: the daemon stopped during the recording and it could not \
          be kept ({}); press the key again once the daemon is back",
@@ -8069,8 +8061,7 @@ mod tests {
 
         // T8: a new press after the release gap while the take is transcribed.
         clock.advance(1_000);
-        let expected =
-            "the take recorded for w1:p1 is still being transcribed; wait for it to land";
+        let expected = "the take recorded for w1:p1 is still being transcribed";
         assert_eq!(
             answer(&request("ptt", PANE_1), &recorder, &runtime).0,
             Reply::Error(expected.to_string()),
@@ -8150,8 +8141,7 @@ mod tests {
 
         // T8: one press while the dictation is transcribed is refused with
         // the pane named; its repeats are the same press, not refusals again.
-        let expected =
-            "the take recorded for w1:p2 is still being transcribed; wait for it to land";
+        let expected = "the take recorded for w1:p2 is still being transcribed";
         assert_eq!(
             answer(&request("ptt", PANE_1), &recorder, &runtime).0,
             Reply::Error(expected.to_string()),
@@ -8765,8 +8755,7 @@ mod tests {
         let mut cancelled = hold.clone();
         cancelled.cancelled = true;
         let recording = "recording for w1:p1: press the push-to-talk key again to finish it";
-        let pipeline =
-            "the take recorded for w1:p1 is still being transcribed; wait for it to land";
+        let pipeline = "the take recorded for w1:p1 is still being transcribed";
         let cancelling = "the recording for w1:p1 is still being cancelled; try again in a moment";
         let rows: Vec<(crate::ptt::HoldState, Option<&str>)> = vec![
             (crate::ptt::HoldState::Idle, None),
