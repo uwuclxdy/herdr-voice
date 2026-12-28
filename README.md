@@ -22,6 +22,7 @@ submitted for you.
   edit them, send when you are ready. With `[delivery] stt_tags = true` the text is
   wrapped in `<stt>...</stt>`, so the agent knows it was spoken.
 - **Live preview.** With `[preview] enabled` and `[stt] engine = "http"`, holding a key shows the transcript in the input box while you speak, and the finished transcript replaces it on release; a failed transcription keeps the preview and says so.
+  Words you type behind the preview stay: the finished transcript then goes to the plugin log instead of the box, and a toast says so.
 - **Swappable engines.** Speech recognition runs locally by default, or through any
   Whisper-compatible endpoint, or through a command you name. The rewrite stage uses
   a coding-agent command-line tool found in `PATH`, an OpenAI-compatible endpoint, or
@@ -104,6 +105,9 @@ with their sizes, downloads the one you pick and verifies it against a pinned
 byte count and digest before anything loads it. `herdr-voice model` lists them
 without installing anything. That engine is slower — see `docs/evidence.md` —
 and needs nothing on the machine but this plugin.
+
+With `[stt] engine = "http"`, a recording over 28 seconds is cut at its pauses and sent in pieces.
+`[stt] whole_takes = true` sends it as one request, for a server that splits long audio itself.
 
 ## Building it
 
