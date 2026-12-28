@@ -852,6 +852,7 @@ dependencies = [
  "candle-nn",
  "candle-transformers",
  "cpal",
+ "icu_normalizer",
  "interprocess",
  "serde",
  "serde_json",

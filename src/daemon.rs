@@ -15,6 +15,7 @@ use crate::bias;
 use crate::capture::{Cancelled, Recorder, Started};
 use crate::config;
 use crate::context;
+use crate::delivery::{Erased, HeldPane, PreviewDeliverer};
 use crate::proto::{Reply, Request};
 use crate::stt::{self, Engine};
 use crate::transport::{self, Address, TransportError};
@@ -121,11 +122,14 @@ pub struct Runtime {
     /// The preview poller of the hold that is recording, when preview is on
     /// and a hold is live. Stopped and joined before the take is stopped.
     pub poller: std::sync::Mutex<Option<crate::preview::poller::Poller>>,
-    /// The preview sessions of the take recording now or left behind by the
-    /// last take, per pane, when preview is on: a kept preview in one pane
-    /// survives a take in another. Shared with each poller thread.
-    pub preview_sessions:
+    /// Per pane, the session of the last take that had a preview there: a kept
+    /// preview in one pane survives a take in another. An entry is replaced by
+    /// the next hold and never removed, so a pane keeps its one deliverer.
+    /// Shared with each poller thread.
+    pub(crate) preview_sessions:
         std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<PreviewSession>>>,
+    /// The waits around the input box a preview is in.
+    pub(crate) preview_timing: crate::delivery::Timing,
     /// `[rewrite] skip_if_plain`, read once with the rest of the
     /// configuration.
     pub skip_if_plain: bool,
@@ -308,8 +312,12 @@ fn cancelled_message(target: &str) -> String {
 /// deadlock. A toggle recording is only marked; the watcher ends it. Without
 /// one, and in hold mode, a hold is refused, not ended: ending one at once is
 /// issue #55.
+///
+/// Kept previews are erased behind the guard, because that can take seconds.
+/// The list is made under it: a hold that begins meanwhile takes its pane's
+/// preview over and is left alone.
 fn cancel(recorder: &Recorder, runtime: &Runtime) -> Reply {
-    let cancelled = {
+    let (cancelled, sessions) = {
         let mut state = hold_of(runtime);
         if runtime.ptt.toggle {
             if let Some(reply) = cancel_toggle_recording(&mut state, runtime) {
@@ -317,11 +325,13 @@ fn cancel(recorder: &Recorder, runtime: &Runtime) -> Reply {
             }
         }
         match cancel_hold(recorder, runtime, &state) {
-            Ok(cancelled) => cancelled,
+            Ok(cancelled) => (cancelled, preview_sessions(runtime)),
             Err(reply) => return reply,
         }
     };
-    cancelled_reply(runtime, cancelled)
+    let reply = cancelled_reply(runtime, cancelled);
+    erase_previews(runtime, &sessions, None);
+    reply
 }
 
 /// Marks a toggle recording cancelled, or refuses a `cancel` after the take
@@ -368,8 +378,7 @@ fn cancel_toggle_recording(state: &mut crate::ptt::HoldState, runtime: &Runtime)
 
 /// `cancel` when no toggle recording exists, run under the hold guard its
 /// caller holds: a hold is refused while it has a take, and a dictate recording
-/// is discarded and kept previews cleared. `Err` carries the refusal to answer
-/// with.
+/// is discarded. `Err` carries the refusal to answer with.
 fn cancel_hold(
     recorder: &Recorder,
     runtime: &Runtime,
@@ -383,13 +392,7 @@ fn cancel_hold(
             "the dictation for {target} is still being transcribed; wait for it to land"
         )));
     }
-    let cancelled = recorder.cancel();
-    // A preview kept in its pane after a failed take is the box's only
-    // content: cancel clears it and makes no other herdr call. Kept under
-    // the hold guard so a ptt cannot start a new preview between the
-    // refusal check and the erase.
-    erase_preview(runtime, None);
-    Ok(cancelled)
+    Ok(recorder.cancel())
 }
 
 /// The reply `cancel` gives for what it discarded: a `Recording` indicator
@@ -1168,10 +1171,8 @@ fn stamp_press(state: &mut crate::ptt::HoldState, now: crate::ptt::Stamp) {
 /// `end_press` or `cancelled` on the hold: the recording goes straight to
 /// `Ending`, so the watcher ends or discards it as soon as the device is open,
 /// and no preview is started for it. Any preview already tracked in the pane
-/// belongs to an earlier take, so it is marked carried on either outcome: its
-/// erase reads the box first, whether this take ends while opening or starts
-/// its own preview (which replaces the session when it can, and when there is
-/// no snapshot leaves the kept one to be erased by that mark).
+/// belongs to an earlier take, so it is marked as one on either outcome: this
+/// take may end while opening, or have no snapshot to start its own from.
 ///
 /// The hold guard stays held through the promotion, the indicator publish and
 /// `start_preview`, so a cancel cannot slip in between them and leave a poller
@@ -1268,17 +1269,12 @@ fn begin_toggle_take(
     }
 }
 
-/// Marks a preview tracked in `pane` as carried and unverified: the take that
-/// just opened in the pane may start no preview of its own — it ended while
-/// its device opened, or the recorder had no snapshot for it — so a preview
-/// kept there by an earlier take is not this take's to erase by count.
+/// Marks a preview tracked in `pane` as an earlier take's: the take that just
+/// opened in the pane may start no preview of its own — it ended while its
+/// device opened, or the recorder had no snapshot for it.
 fn carry_kept_preview(runtime: &Runtime, pane: &str) {
-    let sessions = runtime
-        .preview_sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(session) = sessions.get(pane) {
-        session.carried_unverified.store(true, Ordering::SeqCst);
+    if let Some(session) = preview_session(runtime, pane) {
+        session.live.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1456,136 +1452,151 @@ fn finish_ending(runtime: &Runtime) {
     }
 }
 
-/// The preview's delivery side for one take: the deliverer shared with the
-/// poller thread, and the one journal line a failed preview herdr call gets.
+/// Why a take's final text was not typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalFailure {
+    CouldNotErase,
+    BoxChanged,
+}
+
+impl FinalFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::CouldNotErase => crate::delivery::NOT_ERASED,
+            Self::BoxChanged => "the input box changed during dictation",
+        }
+    }
+
+    fn toast_body(self, target: &str) -> String {
+        let reason = self.reason();
+        match self {
+            Self::CouldNotErase => format!(
+                "{target}: {reason}; press cancel to clear it. The text is in the plugin log"
+            ),
+            Self::BoxChanged => {
+                format!("{target}: {reason}. The text is in the plugin log")
+            }
+        }
+    }
+}
+
+/// The preview's delivery side for one take: the pane's deliverer, which
+/// outlives the take, and what this take did with it.
 pub(crate) struct PreviewSession {
-    deliverer: std::sync::Arc<crate::delivery::PreviewDeliverer>,
+    deliverer: std::sync::Arc<PreviewDeliverer>,
     journal: std::sync::Arc<dyn Journal>,
     reported: AtomicBool,
-    /// True while the tracked text is a kept preview carried from a past take
-    /// in the same pane and not yet checked against the box in this take.
-    carried_unverified: AtomicBool,
+    /// Whether the preview in the box is this take's own. Until the take's
+    /// first update it is one kept from an earlier take.
+    live: AtomicBool,
+    /// The person changed the preview, so this take sends no more of it.
+    stopped: AtomicBool,
 }
 
 impl PreviewSession {
     fn new(
-        deliverer: std::sync::Arc<crate::delivery::PreviewDeliverer>,
+        deliverer: std::sync::Arc<PreviewDeliverer>,
         journal: std::sync::Arc<dyn Journal>,
     ) -> Self {
         Self {
             deliverer,
             journal,
             reported: AtomicBool::new(false),
-            carried_unverified: AtomicBool::new(false),
+            live: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         }
     }
 
-    /// The session of a new take that starts from a kept preview in its pane.
-    fn carried(
-        deliverer: std::sync::Arc<crate::delivery::PreviewDeliverer>,
-        journal: std::sync::Arc<dyn Journal>,
-    ) -> Self {
-        let session = Self::new(deliverer, journal);
-        session.carried_unverified.store(true, Ordering::SeqCst);
-        session
-    }
-
-    /// Shows `text`, first checking a carried kept preview against the box
-    /// once: intact keeps the tracked text, a prefix keeps that much, and a
-    /// box changed otherwise or unreadable is left in place with one journal
-    /// line while the new text starts after it.
-    fn show(&self, text: &str, binary: &str, bound: std::time::Duration) {
-        if self.carried_unverified.swap(false, Ordering::SeqCst) {
-            let pane = self.deliverer.pane();
-            match box_state(&self.deliverer, binary, bound) {
-                BoxState::Unreadable(why) => {
-                    self.journal.write(&preview_not_erased_line(pane, &why));
-                    self.deliverer.retain_prefix(0);
+    /// Shows `text`. The first update of a take replaces a preview kept from
+    /// an earlier one, or goes behind it when the person changed it or there is
+    /// no box to look at.
+    fn show(&self, text: &str) {
+        let mut pane = self.deliverer.hold();
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.live.load(Ordering::SeqCst) {
+            let at = self.deliverer.pane();
+            if pane.has_text() {
+                match pane.erase(false, false) {
+                    Erased::Clear => {}
+                    Erased::Changed => self.journal.write(&preview_left_in_place_line(at)),
+                    Erased::NoBox(why) => {
+                        self.journal.write(&preview_not_erased_line(at, &why));
+                        pane.forget();
+                    }
+                    // Still the earlier take's: the next update tries again.
+                    Erased::Failed(why) => return self.report(&why),
                 }
-                BoxState::Changed => {
-                    self.journal.write(&preview_left_in_place_line(pane));
-                    self.deliverer.retain_prefix(0);
-                }
-                BoxState::Intact => {}
-                BoxState::Prefix(graphemes) => self.deliverer.retain_prefix(graphemes),
+            } else {
+                pane.forget();
             }
+            self.live.store(true, Ordering::SeqCst);
         }
-        if let Err(why) = self.deliverer.show(text) {
-            self.report(&why);
+        match pane.update(text) {
+            Ok(in_step) => self.stopped.store(!in_step, Ordering::SeqCst),
+            Err(why) => self.report(&why),
         }
     }
 
-    fn carried_unverified(&self) -> bool {
-        self.carried_unverified.load(Ordering::SeqCst)
+    /// Erases the preview and forgets it unless some of it may be left. One of
+    /// the running take (`live`) goes by its count when the pane shows no box,
+    /// but not after the person changed it.
+    fn erase(&self, pane: &mut HeldPane<'_>, live: bool, checked: bool) -> Erased {
+        let ended = match pane.erase(live, checked) {
+            Erased::NoBox(_) if live && self.stopped.load(Ordering::SeqCst) => Erased::Changed,
+            Erased::NoBox(_) if live => match pane.erase_counted() {
+                Ok(()) => Erased::Clear,
+                Err(why) => Erased::Failed(why.to_string()),
+            },
+            ended => ended,
+        };
+        if matches!(ended, Erased::Clear | Erased::Changed) {
+            pane.forget();
+        }
+        ended
     }
 
-    /// Erases a live take's own preview before delivery, trusting the tracked
-    /// count: the box holds the last display text the deliverer sent.
-    fn erase_live(&self) {
-        if let Err(why) = self.deliverer.erase_all() {
-            self.report(&why);
+    /// Clears the way for a take's final text; the answer is why that text
+    /// must not be typed.
+    fn erase_before_delivery(&self, pane: &mut HeldPane<'_>, live: bool) -> Option<FinalFailure> {
+        if !pane.has_text() {
+            return None;
+        }
+        let at = self.deliverer.pane();
+        match self.erase(pane, live, true) {
+            Erased::Clear => None,
+            Erased::Changed if live => Some(FinalFailure::BoxChanged),
+            Erased::Changed => {
+                self.journal.write(&preview_left_in_place_line(at));
+                None
+            }
+            Erased::NoBox(why) => {
+                self.journal.write(&preview_not_erased_line(at, &why));
+                None
+            }
+            Erased::Failed(_) => Some(FinalFailure::CouldNotErase),
         }
     }
 
-    /// Erases a cancelled live take's own preview with the trusted tracked
-    /// count, wording a failure the way a cancel does. Returns whether the
-    /// session is settled; a failed erase stays tracked for a later cancel to
-    /// retry.
-    fn erase_live_cancelled(&self) -> bool {
-        match self.deliverer.erase_all() {
-            Ok(()) => true,
-            Err(why) => {
-                self.journal.write(&preview_erase_failed_line(
-                    self.deliverer.pane(),
-                    &why,
-                    KeptEraseMode::Cancel,
-                ));
-                false
-            }
+    /// Erases the preview for `cancel`, unless a newer hold took the pane over.
+    fn erase_for_cancel(&self, runtime: &Runtime, live: bool) {
+        let mut pane = self.deliverer.hold();
+        let at = self.deliverer.pane();
+        let newest = preview_session(runtime, at)
+            .is_some_and(|session| std::ptr::eq(std::sync::Arc::as_ptr(&session), self));
+        if !newest || !pane.has_text() {
+            return;
+        }
+        match self.erase(&mut pane, live, false) {
+            Erased::Clear => {}
+            Erased::Changed => self.journal.write(&preview_left_in_place_line(at)),
+            Erased::NoBox(why) => self.journal.write(&preview_not_erased_line(at, &why)),
+            Erased::Failed(why) => self.journal.write(&preview_erase_failed_line(at, &why)),
         }
     }
 
-    /// Erases a preview a past take left in the box, after reading the box:
-    /// only the part of the sent preview the box still ends with is erased,
-    /// and nothing is erased when the box changed or could not be read.
-    /// Returns whether the session is settled (forget it) or should stay
-    /// tracked so a later cancel can retry.
-    fn erase_kept(&self, binary: &str, bound: std::time::Duration, mode: KeptEraseMode) -> bool {
-        if !self.has_text() {
-            return true;
-        }
-        let pane = self.deliverer.pane();
-        match box_state(&self.deliverer, binary, bound) {
-            BoxState::Unreadable(why) => {
-                self.journal.write(&preview_not_erased_line(pane, &why));
-                false
-            }
-            BoxState::Changed => {
-                self.journal.write(&preview_left_in_place_line(pane));
-                true
-            }
-            BoxState::Intact => self.erase_matched(crate::delivery::KeptMatch::Whole, mode),
-            BoxState::Prefix(graphemes) => {
-                self.erase_matched(crate::delivery::KeptMatch::Prefix(graphemes), mode)
-            }
-        }
-    }
-
-    fn erase_matched(&self, matched: crate::delivery::KeptMatch, mode: KeptEraseMode) -> bool {
-        match self.deliverer.erase_matched(matched) {
-            Ok(()) => true,
-            Err(why) => {
-                self.journal.write(&preview_erase_failed_line(
-                    self.deliverer.pane(),
-                    &why,
-                    mode,
-                ));
-                false
-            }
-        }
-    }
-
-    fn report(&self, why: &crate::delivery::DeliveryError) {
+    fn report(&self, why: &str) {
         if self.reported.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1593,52 +1604,43 @@ impl PreviewSession {
             .write(&preview_delivery_failed_line(self.deliverer.pane(), why));
     }
 
-    /// Whether the preview put text in its pane that is still there.
+    /// Whether `cancel` has a preview to clear in the box.
     fn has_text(&self) -> bool {
-        self.deliverer.sent_graphemes() > 0
+        self.deliverer.hold().has_text() && !self.stopped.load(Ordering::SeqCst)
     }
 }
 
-/// How a preview's erase failure is worded: `cancel` clears boxes and cancels
-/// no take, while a take about to deliver is still on its way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KeptEraseMode {
-    Cancel,
-    Deliver,
+/// The session of the last take that had a preview in `pane`.
+fn preview_session(runtime: &Runtime, pane: &str) -> Option<std::sync::Arc<PreviewSession>> {
+    runtime
+        .preview_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(pane)
+        .cloned()
 }
 
-/// What the box's recent text holds of a deliverer's tracked preview.
-enum BoxState {
-    /// The box ends with the whole sent preview.
-    Intact,
-    /// The box ends with this many graphemes from the start of the sent preview.
-    Prefix(usize),
-    /// The box does not end with any part of the sent preview.
-    Changed,
-    /// The pane could not be read; the text is the reason for the journal line.
-    Unreadable(String),
-}
-
-/// Reads `pane`'s recent text and compares it with `deliverer`'s tracked
-/// preview. The read is bounded by `bound` and its output by
-/// `bias::pane::PANE_LINES`.
-fn box_state(
-    deliverer: &crate::delivery::PreviewDeliverer,
-    binary: &str,
-    bound: std::time::Duration,
-) -> BoxState {
-    let pane = deliverer.pane();
-    match crate::bias::pane::read_within(pane, crate::bias::pane::PANE_LINES, binary, bound) {
-        Err(why) => BoxState::Unreadable(format!(
-            "reading the input box failed ({})",
-            why.to_string().replace('\n', " ")
-        )),
-        Ok(box_text) => match deliverer.kept_match(&box_text) {
-            crate::delivery::KeptMatch::Whole => BoxState::Intact,
-            crate::delivery::KeptMatch::Prefix(graphemes) => BoxState::Prefix(graphemes),
-            crate::delivery::KeptMatch::Changed => BoxState::Changed,
+/// The session of a take that begins in `pane`. The pane's deliverer is the one
+/// every earlier take used: it knows a preview that is still in the box, and its
+/// lock makes this take wait for a `cancel` at work there. The box is read only
+/// on the first update, off the ptt thread: a hold that ends before any update
+/// leaves a kept preview untouched for `cancel` or the next take.
+fn new_preview_session(runtime: &Runtime, pane: &str) -> std::sync::Arc<PreviewSession> {
+    let deliverer = preview_session(runtime, pane).map_or_else(
+        || {
+            std::sync::Arc::new(PreviewDeliverer::new(
+                pane,
+                std::sync::Arc::clone(&runtime.deliverer),
+                runtime.herdr_binary.clone(),
+                runtime.preview_timing,
+            ))
         },
-    }
+        |session| std::sync::Arc::clone(&session.deliverer),
+    );
+    std::sync::Arc::new(PreviewSession::new(
+        deliverer,
+        std::sync::Arc::clone(&runtime.preview.journal),
+    ))
 }
 
 /// Starts the live preview's poller for the hold that just went live, writing
@@ -1651,34 +1653,11 @@ fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
     let Some(snapshot) = recorder.snapshot() else {
         return;
     };
-    // A preview left in this pane by the last take may still be in the box:
-    // the new deliverer starts from that text, so its first update replaces
-    // it instead of being typed after it. The box is read only on that first
-    // update, off the ptt thread: a hold that ends before any update leaves
-    // the kept preview untouched for `cancel` or the next take to verify.
-    let carried = {
-        let held = runtime
-            .preview_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.get(pane)
-            .filter(|session| session.has_text())
-            .map(|session| std::sync::Arc::clone(&session.deliverer))
-    };
-    let session = std::sync::Arc::new(match carried {
-        Some(deliverer) => {
-            PreviewSession::carried(deliverer, std::sync::Arc::clone(&runtime.preview.journal))
-        }
-        None => PreviewSession::new(
-            fresh_preview_deliverer(runtime, pane),
-            std::sync::Arc::clone(&runtime.preview.journal),
-        ),
-    });
+    let session = new_preview_session(runtime, pane);
     let shown = std::sync::Arc::clone(&session);
     let hold = std::sync::Arc::clone(&runtime.hold);
     let min_hold_ms = runtime.ptt.min_hold_ms;
     let toggle = runtime.ptt.toggle;
-    let herdr_binary = runtime.herdr_binary.clone();
     let on_display = Box::new(move |text: String| {
         // A hold shorter than `min_hold_ms` is a tap whose recording is
         // discarded, and a tap must not write into the box. The hold's own
@@ -1699,7 +1678,7 @@ fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
             }
         };
         if long_enough {
-            shown.show(&text, &herdr_binary, crate::bias::pane::BOUND);
+            shown.show(&text);
         }
     });
     let Some(poller) = runtime.preview.begin(snapshot, on_display) else {
@@ -1718,102 +1697,60 @@ fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
     drop(previous);
 }
 
-fn fresh_preview_deliverer(
-    runtime: &Runtime,
-    pane: &str,
-) -> std::sync::Arc<crate::delivery::PreviewDeliverer> {
-    std::sync::Arc::new(crate::delivery::PreviewDeliverer::new(
-        pane.to_string(),
-        std::sync::Arc::clone(&runtime.deliverer),
-    ))
-}
-
-/// Erases the previews a take left in input boxes: the live toggle recording
-/// the watcher discarded in `live_pane` (trusting its tracked count, as
-/// delivery does, unless it still carries an unverified kept preview) and
-/// every kept preview from a past take, each after reading its box (see
-/// `PreviewSession::erase_kept`). A session whose box could not be read or
-/// whose erase failed stays tracked, so a later cancel can retry. The live
-/// take's poller has been stopped and joined before this runs, so nothing can
-/// type into a box after it is erased.
-fn erase_preview(runtime: &Runtime, live_pane: Option<&str>) {
-    let sessions: Vec<(String, std::sync::Arc<PreviewSession>)> = {
-        let mut held = runtime
-            .preview_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::take(&mut *held).into_iter().collect()
-    };
-    for (pane, session) in sessions {
-        let settled = if Some(pane.as_str()) == live_pane && !session.carried_unverified() {
-            session.erase_live_cancelled()
-        } else {
-            session.erase_kept(
-                &runtime.herdr_binary,
-                crate::bias::pane::BOUND,
-                KeptEraseMode::Cancel,
-            )
-        };
-        if !settled {
-            runtime
-                .preview_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(pane, session);
-        }
-    }
-}
-
-/// Erases the preview in `pane` before a take delivers there: the live
-/// hold's own preview on the `Ending` path, trusting the tracked count, or a
-/// kept preview — while the hold is idle, a dictate take's path, and on
-/// `Ending` when the hold carried a kept preview it never updated — only
-/// after reading the box. A preview kept in another pane stays tracked for
-/// `cancel`, and a live hold's preview is never taken.
-fn erase_preview_in(runtime: &Runtime, pane: &str) {
-    let kept = {
-        let state = hold_of(runtime);
-        match &*state {
-            crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => true,
-            crate::ptt::HoldState::Ending(hold) => {
-                if hold.target != pane {
-                    return;
-                }
-                false
-            }
-            crate::ptt::HoldState::Opening(_) | crate::ptt::HoldState::Live(_) => return,
-        }
-    };
-    let session = runtime
+/// The preview of every pane that had one, with its pane's name.
+fn preview_sessions(runtime: &Runtime) -> Vec<(String, std::sync::Arc<PreviewSession>)> {
+    runtime
         .preview_sessions
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(pane);
-    let Some(session) = session else {
-        return;
-    };
-    if kept || session.carried_unverified() {
-        session.erase_kept(
-            &runtime.herdr_binary,
-            crate::bias::pane::BOUND,
-            KeptEraseMode::Deliver,
-        );
-    } else {
-        session.erase_live();
+        .iter()
+        .map(|(pane, session)| (pane.clone(), std::sync::Arc::clone(session)))
+        .collect()
+}
+
+/// Erases what takes left in the input boxes of `sessions`: the preview of the
+/// toggle recording the watcher discarded in `live_pane`, and every one kept
+/// from an earlier take. One that could not be erased stays tracked, so a later
+/// `cancel` tries again. The discarded take's poller has been joined before
+/// this runs, and the caller holds no lock of the daemon.
+fn erase_previews(
+    runtime: &Runtime,
+    sessions: &[(String, std::sync::Arc<PreviewSession>)],
+    live_pane: Option<&str>,
+) {
+    for (pane, session) in sessions {
+        let live = live_pane == Some(pane) && session.live.load(Ordering::SeqCst);
+        session.erase_for_cancel(runtime, live);
     }
 }
 
-/// Whether a tracked preview put text in its box: the session for `pane`
-/// when one is named, otherwise any tracked pane's.
+/// The preview a take has to erase before it delivers into `pane`, and whether
+/// it is the take's own: on the `Ending` path the hold's, unless the hold never
+/// updated the one it found there; while the hold is idle, a dictate take's
+/// path, one kept from an earlier take. A live hold's preview is never taken,
+/// and one kept in another pane stays for `cancel`.
+fn preview_to_erase(
+    runtime: &Runtime,
+    pane: &str,
+) -> Option<(std::sync::Arc<PreviewSession>, bool)> {
+    let ending = match &*hold_of(runtime) {
+        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => false,
+        crate::ptt::HoldState::Ending(hold) if hold.target == pane => true,
+        crate::ptt::HoldState::Ending(_)
+        | crate::ptt::HoldState::Opening(_)
+        | crate::ptt::HoldState::Live(_) => return None,
+    };
+    let session = preview_session(runtime, pane)?;
+    let live = ending && session.live.load(Ordering::SeqCst);
+    Some((session, live))
+}
+
+/// Whether a preview is in its input box for `cancel` to clear: in `pane` when
+/// one is named, otherwise in any pane.
 fn preview_has_text(runtime: &Runtime, pane: Option<&str>) -> bool {
-    let sessions = runtime
-        .preview_sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match pane {
-        Some(pane) => sessions.get(pane).is_some_and(|session| session.has_text()),
-        None => sessions.values().any(|session| session.has_text()),
-    }
+    preview_sessions(runtime)
+        .iter()
+        .any(|(at, session)| pane.is_none_or(|pane| pane == at) && session.has_text())
 }
 
 /// Asks the take's preview poller to stop, if one is running, and hands its
@@ -1833,9 +1770,9 @@ fn request_preview_stop(runtime: &Runtime) -> Option<crate::preview::poller::Pol
 
 /// Waits for the poller's thread after the recorder is stopped and before the
 /// take is transcribed: at most the bound on the request in flight (2 seconds,
-/// or up to 16 seconds after timed-out requests) or on an in-flight preview
-/// update — a box verification read (5 seconds) and up to a `send-keys` and a
-/// `send-text` call (10 seconds each) — whose answer is dropped.
+/// or up to 16 seconds after timed-out requests) or on the preview update in
+/// flight, which first waits for a `cancel` at work in the same pane
+/// (`docs/design.md`, "Bounds on outward calls").
 fn join_preview(runtime: &Runtime, poller: Option<crate::preview::poller::Poller>) {
     let Some(mut poller) = poller else {
         return;
@@ -1860,7 +1797,7 @@ fn discard_cancelled_take(recorder: &Recorder, runtime: &Runtime, hold: &crate::
     join_preview(runtime, poller);
     drop(recorder.cancel());
     publish(runtime, Activity::Idle);
-    erase_preview(runtime, Some(&hold.target));
+    erase_previews(runtime, &preview_sessions(runtime), Some(&hold.target));
 }
 
 /// A hold that was released: stop the recording and run the take through the
@@ -2271,18 +2208,40 @@ fn transcribe_take(
 
     // The final text replaces whatever the live preview left in the box. On a
     // hold's path the poller has been joined and this runs on the watcher's
-    // thread before delivery; a dictate take clears a preview only in the pane
-    // it delivers to and leaves one kept in another pane alone.
-    erase_preview_in(runtime, &take.target);
+    // thread. The pane stays held until the text is in, so nothing of another
+    // take or a `cancel` lands in between.
+    let preview = preview_to_erase(runtime, &take.target);
+    let mut pane = preview
+        .as_ref()
+        .map(|(session, _)| session.deliverer.hold());
+    if let (Some((session, live)), Some(held)) = (&preview, &mut pane) {
+        let failure = session
+            .erase_before_delivery(held, *live)
+            // A changed box costs a take without text nothing.
+            .filter(|why| *why == FinalFailure::CouldNotErase || !text.trim().is_empty());
+        if let Some(failure) = failure {
+            drop(pane);
+            let body = failure.toast_body(&take.target.replace('\n', " "));
+            return final_delivery_failed(runtime, take, &text, failure.reason(), &body);
+        }
+    }
 
-    match crate::delivery::deliver(
+    let read_box = || crate::delivery::read_box(&take.target, &runtime.herdr_binary).ok();
+    let delivered = crate::delivery::deliver(
         runtime.deliverer.as_ref(),
         runtime.delivery_settings.submit,
         runtime.delivery_settings.stt_tags,
         take.agent.as_deref(),
         &take.target,
         &text,
-    ) {
+        &crate::delivery::Typing {
+            read_box: &read_box,
+            behind: pane.as_ref().map_or("", |pane| pane.behind.as_str()),
+            timing: runtime.preview_timing,
+        },
+    );
+    drop(pane);
+    match delivered {
         Ok(()) => {
             // A take that was read is a take nobody needs to find — the other
             // half of the rule `capture::discard` states. Only here: every other
@@ -2332,38 +2291,41 @@ fn transcribe_take(
             )
         }
         Err(why) => {
-            // Whether a pane id or a path can carry a newline was never
-            // established either way, and both sit ahead of the transcript in
-            // the reply below — collapsing them costs nothing and defends the
-            // reply regardless.
-            let target = take.target.replace('\n', " ");
-            let path = take.path.display().to_string().replace('\n', " ");
-            let why = why.to_string().replace('\n', " ");
-            runtime.journal.write(&delivery_failed_line(&target, &why));
-            if runtime.delivery_settings.toasts {
-                // A toast that could not be shown must not stop the journal
-                // line or the client's reply from getting through — but its
-                // own failure is still a lost diagnostic, so it is journaled.
-                if let Err(toast_why) = runtime.deliverer.notify(
-                    "Delivery failed",
-                    &format!("{target}: the text is in the plugin log"),
-                ) {
-                    runtime.journal.write(&toast_failed_line(
-                        &toast_why.to_string().replace('\n', " "),
-                    ));
-                }
-            }
-            (
-                Reply::Error(format!(
-                    "could not deliver to {target} ({why}) — the take is kept at {path}; text: {}",
-                    text.replace('\n', " "),
-                )),
-                // The journal line and the toast above are this branch's own
-                // report; a caller that reported again would double it.
-                Reported::Yes,
-            )
+            let body = format!(
+                "{}: the text is in the plugin log",
+                take.target.replace('\n', " ")
+            );
+            final_delivery_failed(runtime, take, &text, &why.to_string(), &body)
         }
     }
+}
+
+/// A take whose text was not typed: the journal line with the reason, the
+/// toast, the take kept, and a reply that carries the text.
+fn final_delivery_failed(
+    runtime: &Runtime,
+    take: &crate::capture::Take,
+    text: &str,
+    why: &str,
+    toast_body: &str,
+) -> (Reply, Reported) {
+    // Whether a pane id or a path can carry a newline was never established
+    // either way, and both sit ahead of the transcript in the reply below —
+    // collapsing them costs nothing and defends the reply regardless.
+    let target = take.target.replace('\n', " ");
+    let path = take.path.display().to_string().replace('\n', " ");
+    let why = why.replace('\n', " ");
+    runtime.journal.write(&delivery_failed_line(&target, &why));
+    toast(runtime, "Delivery failed", toast_body);
+    (
+        Reply::Error(format!(
+            "could not deliver to {target} ({why}) — the take is kept at {path}; text: {}",
+            text.replace('\n', " "),
+        )),
+        // The journal line and the toast above are this take's own report; a
+        // caller that reported again would double it.
+        Reported::Yes,
+    )
 }
 
 /// Which of five things the rewrite stage did, rather than what it produced.
@@ -2676,17 +2638,17 @@ pub(crate) fn preview_failed_line(why: &str) -> String {
 /// Written once per take when a live take's herdr call that keys preview text
 /// into the box failed. The deliverer counts only calls that succeeded, so the
 /// erase at the end still names only graphemes that reached the pane.
-fn preview_delivery_failed_line(pane: &str, why: &crate::delivery::DeliveryError) -> String {
+fn preview_delivery_failed_line(pane: &str, why: &str) -> String {
     format!(
         "preview delivery failed: pane={} reason={}; the box holds what the preview \
          sent successfully and the take continues",
         pane.replace('\n', " "),
-        why.to_string().replace('\n', " ")
+        why.replace('\n', " ")
     )
 }
 
-/// Written when a kept preview's box no longer ends with the sent text, so
-/// nothing was erased.
+/// Written when a preview in the box is not the text that was sent, so nothing
+/// was erased.
 fn preview_left_in_place_line(pane: &str) -> String {
     format!(
         "preview left in place: pane={}; the input box changed since the preview was \
@@ -2706,24 +2668,13 @@ fn preview_not_erased_line(pane: &str, why: &str) -> String {
     )
 }
 
-/// Written when the herdr call erasing a kept preview failed. A `cancel` can
-/// be pressed again; a take about to deliver leaves the preview ahead of its
-/// text.
-fn preview_erase_failed_line(
-    pane: &str,
-    why: &crate::delivery::DeliveryError,
-    mode: KeptEraseMode,
-) -> String {
-    let next = match mode {
-        KeptEraseMode::Cancel => "the preview stays in the input box — press cancel to clear it",
-        KeptEraseMode::Deliver => {
-            "the preview stays in the input box and any new text goes after it — clear it by hand"
-        }
-    };
+/// Written when `cancel` could not erase a preview. It can be pressed again.
+fn preview_erase_failed_line(pane: &str, why: &str) -> String {
     format!(
-        "preview erase failed: pane={} reason={}; {next}",
+        "preview erase failed: pane={} reason={}; the preview stays in the input box — press \
+         cancel to clear it",
         pane.replace('\n', " "),
-        why.to_string().replace('\n', " ")
+        why.replace('\n', " ")
     )
 }
 
@@ -2863,6 +2814,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         preview,
         poller: std::sync::Mutex::new(None),
         preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        preview_timing: crate::delivery::Timing::default(),
         skip_if_plain: loaded.config.rewrite.skip_if_plain,
         sentence_case: loaded.config.rewrite.sentence_case,
         spoken_quotes: loaded.config.rewrite.spoken_quotes,
@@ -3067,6 +3019,7 @@ pub mod tests_support {
             preview: crate::preview::Runtime::default(),
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            preview_timing: crate::delivery::Timing::fast(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -3093,6 +3046,9 @@ pub mod tests_support {
 mod tests {
     use super::tests_support::{RecordingJournal, TestJournal, MISSING_HERDR};
     use super::*;
+
+    #[cfg(unix)]
+    mod simulated_box;
 
     /// A recorder that hears one quiet moment and stops. Enough for the dispatch
     /// tests, which are about which branch runs, not about audio.
@@ -3137,6 +3093,7 @@ mod tests {
             preview: crate::preview::Runtime::default(),
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            preview_timing: crate::delivery::Timing::fast(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -3463,6 +3420,7 @@ mod tests {
             preview: crate::preview::Runtime::default(),
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            preview_timing: crate::delivery::Timing::fast(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -4658,6 +4616,7 @@ mod tests {
             preview: crate::preview::Runtime::default(),
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            preview_timing: crate::delivery::Timing::fast(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -4815,17 +4774,6 @@ mod tests {
                 .unwrap()
                 .push("deliver:notify".to_string());
             self.inner.notify(title, body)
-        }
-        fn send_keys(
-            &self,
-            pane: &str,
-            keys: &[&str],
-        ) -> Result<(), crate::delivery::DeliveryError> {
-            self.trace
-                .lock()
-                .unwrap()
-                .push(format!("deliver:send_keys:{pane}"));
-            self.inner.send_keys(pane, keys)
         }
     }
 
@@ -5328,13 +5276,8 @@ mod tests {
         ))));
         runtime.rewrite = crate::rewrite::Resolution::Off;
         runtime.sentence_case = false;
-        let preview = std::sync::Arc::new(crate::delivery::PreviewDeliverer::new(
-            "wJ:pE",
-            std::sync::Arc::new(fake.clone()),
-        ));
-        preview.show("half a sentence").expect("the preview shows");
-        let journal: std::sync::Arc<dyn Journal> = std::sync::Arc::new(StderrJournal);
-        let session = std::sync::Arc::new(PreviewSession::new(preview, journal));
+        let session = new_preview_session(&runtime, "wJ:pE");
+        session.show("half a sentence");
         runtime
             .preview_sessions
             .lock()
@@ -5361,9 +5304,9 @@ mod tests {
                     "wJ:pE".into(),
                     "half a sentence".into()
                 ),
-                crate::delivery::tests_support::Call::SendKeys(
+                crate::delivery::tests_support::Call::Insert(
                     "wJ:pE".into(),
-                    vec!["backspace".to_string(); "half a sentence".len()]
+                    "\u{7f}".repeat("half a sentence".len())
                 ),
             ]
         );
@@ -10985,10 +10928,40 @@ mod tests {
         dir: std::path::PathBuf,
         script: std::path::PathBuf,
         boxes: std::path::PathBuf,
+        screens: Screens,
         argv: std::path::PathBuf,
         ready: std::path::PathBuf,
         gate: std::path::PathBuf,
         started: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    type Screens =
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, simulated_box::Screen>>>;
+
+    #[cfg(unix)]
+    struct TypingHerdr {
+        inner: crate::delivery::HerdrDeliverer,
+        boxes: std::path::PathBuf,
+        screens: Screens,
+    }
+
+    #[cfg(unix)]
+    impl crate::delivery::Deliverer for TypingHerdr {
+        fn insert(&self, pane: &str, text: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.inner.insert(pane, text)?;
+            if let Some(screen) = self.screens.lock().unwrap().get_mut(pane) {
+                screen.type_in(text);
+                std::fs::write(self.boxes.join(pane), screen.draw()).expect("write box");
+            }
+            Ok(())
+        }
+        fn submit(&self, pane: &str, text: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.inner.submit(pane, text)
+        }
+        fn notify(&self, title: &str, body: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.inner.notify(title, body)
+        }
     }
 
     #[cfg(unix)]
@@ -11030,6 +11003,7 @@ mod tests {
                 dir,
                 script,
                 boxes,
+                screens: Screens::default(),
                 argv,
                 ready,
                 gate,
@@ -11041,8 +11015,24 @@ mod tests {
             self.script.to_string_lossy().into_owned()
         }
 
+        /// Gives `pane` an input box that holds `text`. What herdr takes from
+        /// then on shows in it.
         fn set_box(&self, pane: &str, text: &str) {
-            std::fs::write(self.boxes.join(pane), text).expect("write box");
+            let screen = simulated_box::Screen::new(text, 120, 30);
+            std::fs::write(self.boxes.join(pane), screen.draw()).expect("write box");
+            self.screens
+                .lock()
+                .unwrap()
+                .insert(pane.to_string(), screen);
+        }
+
+        /// `inner`, with every text it accepts typed into the pane's box.
+        fn typing(&self, inner: crate::delivery::HerdrDeliverer) -> TypingHerdr {
+            TypingHerdr {
+                inner,
+                boxes: self.boxes.clone(),
+                screens: std::sync::Arc::clone(&self.screens),
+            }
         }
 
         fn fail_reads(&self) {
@@ -11104,13 +11094,6 @@ mod tests {
         fn notify(&self, title: &str, body: &str) -> Result<(), crate::delivery::DeliveryError> {
             self.inner.notify(title, body)
         }
-        fn send_keys(
-            &self,
-            pane: &str,
-            keys: &[&str],
-        ) -> Result<(), crate::delivery::DeliveryError> {
-            self.inner.send_keys(pane, keys)
-        }
     }
 
     /// Sends `notify` through its own bound, so a toast that is not the wedged
@@ -11132,13 +11115,6 @@ mod tests {
         }
         fn notify(&self, title: &str, body: &str) -> Result<(), crate::delivery::DeliveryError> {
             self.notify.notify(title, body)
-        }
-        fn send_keys(
-            &self,
-            pane: &str,
-            keys: &[&str],
-        ) -> Result<(), crate::delivery::DeliveryError> {
-            self.calls.send_keys(pane, keys)
         }
     }
 
@@ -11213,7 +11189,7 @@ mod tests {
             let pane_reader = FakePaneReader::new(tag, "");
             let (mut runtime, clock) =
                 runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), submit);
-            runtime.deliverer = std::sync::Arc::new(herdr.deliverer());
+            runtime.deliverer = std::sync::Arc::new(pane_reader.typing(herdr.deliverer()));
             runtime.herdr_binary = pane_reader.binary();
             runtime.recognition = Ok(recognition);
             runtime.delivery_settings.toasts = toasts;
@@ -11321,13 +11297,31 @@ mod tests {
 
     #[cfg(unix)]
     fn erased(pane: &str, graphemes: usize) -> Vec<String> {
-        let mut call = vec![
-            "pane".to_string(),
-            "send-keys".to_string(),
-            pane.to_string(),
-        ];
-        call.extend(vec!["backspace".to_string(); graphemes]);
-        call
+        herdr_call(&["pane", "send-text", pane, &"\u{7f}".repeat(graphemes)])
+    }
+
+    /// A preview's first characters in a box: a marker shows what stands there,
+    /// and goes with the call that types them.
+    #[cfg(unix)]
+    fn begun(pane: &str, text: &str) -> [Vec<String>; 2] {
+        [
+            herdr_call(&["pane", "send-text", pane, "·"]),
+            herdr_call(&["pane", "send-text", pane, &format!("\u{7f}{text}")]),
+        ]
+    }
+
+    /// The erase of `graphemes` from a box: the marker, and one backspace more.
+    #[cfg(unix)]
+    fn looked_and_erased(pane: &str, graphemes: usize) -> [Vec<String>; 2] {
+        [
+            herdr_call(&["pane", "send-text", pane, "·"]),
+            erased(pane, graphemes + 1),
+        ]
+    }
+
+    #[cfg(unix)]
+    fn is_erase(call: &[String]) -> bool {
+        call.get(3).is_some_and(|text| text.contains('\u{7f}'))
     }
 
     #[cfg(unix)]
@@ -11405,9 +11399,7 @@ mod tests {
         assert!(kept.contains("press cancel to clear it"), "{kept}");
         assert!(!kept.contains("backspace"), "{kept}");
         assert!(
-            !calls
-                .iter()
-                .any(|call| call.get(1).map(String::as_str) == Some("send-keys")),
+            !calls.iter().any(|call| is_erase(call)),
             "a failed transcription must not erase the preview: {calls:?}"
         );
         let toast = calls
@@ -11468,7 +11460,7 @@ mod tests {
         let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
         assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
         let mut expected = before;
-        expected.push(erased("w1:p1", 12));
+        expected.extend(looked_and_erased("w1:p1", 12));
         assert_eq!(
             rig.herdr.calls(),
             expected,
@@ -11483,7 +11475,13 @@ mod tests {
         assert_eq!(
             reads.last(),
             Some(&herdr_call(&[
-                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+                "pane",
+                "read",
+                "w1:p1",
+                "--source",
+                "detection",
+                "--format",
+                "text",
             ])),
             "cancel reads the pane before erasing: {reads:?}"
         );
@@ -11541,7 +11539,7 @@ mod tests {
             "the poller is stopped and taken"
         );
         assert!(
-            rig.runtime.preview_sessions.lock().unwrap().is_empty(),
+            !preview_has_text(&rig.runtime, None),
             "the live preview's session is gone"
         );
         let waits = rig.preview_clock.waits();
@@ -11607,7 +11605,7 @@ mod tests {
             "the cancelled recording's live preview leaves the box as the watcher would erase it"
         );
         assert!(rig.runtime.poller.lock().unwrap().is_none());
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+        assert!(!preview_has_text(&rig.runtime, None));
     }
 
     #[cfg(unix)]
@@ -11705,17 +11703,21 @@ mod tests {
         rig.unblock_reads();
         talking.join().expect("the talking thread ends");
         wait_for_idle(&rig.runtime);
+        let [marker, kept_gone] = looked_and_erased("w1:p1", 12);
         assert_eq!(
             rig.herdr.calls(),
             vec![
                 shown,
-                herdr_call(&["pane", "send-text", "w1:p1", " now"]),
-                erased("w1:p1", 16),
+                marker.clone(),
+                kept_gone,
+                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker now"]),
+                marker,
+                erased("w1:p1", 17),
             ],
             "the thread's update lands first, then the watcher erases the box"
         );
         assert!(
-            rig.runtime.preview_sessions.lock().unwrap().is_empty(),
+            !preview_has_text(&rig.runtime, None),
             "nothing is left tracked after the erase"
         );
     }
@@ -11789,7 +11791,7 @@ mod tests {
             let pane_reader = FakePaneReader::new(tag, "");
             let (mut runtime, clock) =
                 runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), false);
-            runtime.deliverer = std::sync::Arc::new(herdr.deliverer());
+            runtime.deliverer = std::sync::Arc::new(pane_reader.typing(herdr.deliverer()));
             runtime.herdr_binary = pane_reader.binary();
             runtime.recognition = Ok(recognition);
             runtime.ptt.toggle = true;
@@ -11933,16 +11935,21 @@ mod tests {
         assert_eq!(
             reads.last(),
             Some(&herdr_call(&[
-                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+                "pane",
+                "read",
+                "w1:p1",
+                "--source",
+                "detection",
+                "--format",
+                "text",
             ])),
             "the kept preview was verified by reading the box: {reads:?}"
         );
         let calls = rig.herdr.calls();
-        assert!(
-            !calls
-                .iter()
-                .any(|call| call.get(1).map(String::as_str) == Some("send-keys")),
-            "no backspace was sent blindly: {calls:?}"
+        assert_eq!(
+            calls[1..3],
+            looked_and_erased("w1:p1", 0),
+            "only the marker was erased: {calls:?}"
         );
         assert_eq!(
             calls.last(),
@@ -12005,13 +12012,23 @@ mod tests {
         assert_eq!(
             reads.last(),
             Some(&herdr_call(&[
-                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+                "pane",
+                "read",
+                "w1:p1",
+                "--source",
+                "detection",
+                "--format",
+                "text",
             ])),
             "the kept preview was verified by reading the box: {reads:?}"
         );
         assert_eq!(
             rig.herdr.calls(),
-            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
+            [
+                &[herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])][..],
+                &looked_and_erased("w1:p1", 0),
+            ]
+            .concat(),
             "the changed box was left alone and nothing was delivered"
         );
         let lines = rig.journal.0.lock().unwrap().clone();
@@ -12070,7 +12087,11 @@ mod tests {
             .expect("the watcher ends");
         assert_eq!(
             rig.herdr.calls(),
-            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
+            [
+                &[herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])][..],
+                &looked_and_erased("w1:p1", 0),
+            ]
+            .concat(),
             "nothing is erased by count from a box the person typed into"
         );
     }
@@ -12203,13 +12224,23 @@ mod tests {
         assert_eq!(
             reads.last(),
             Some(&herdr_call(&[
-                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+                "pane",
+                "read",
+                "w1:p1",
+                "--source",
+                "detection",
+                "--format",
+                "text",
             ])),
             "the failed take's preview was read before anything was erased: {reads:?}"
         );
         assert_eq!(
             rig.herdr.calls(),
-            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
+            [
+                &[herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])][..],
+                &looked_and_erased("w1:p1", 0),
+            ]
+            .concat(),
             "the changed box was left alone: no blind backspaces"
         );
         let lines = rig.journal.0.lock().unwrap().clone();
@@ -12257,64 +12288,6 @@ mod tests {
                 .is_some_and(|session| session.has_text()),
             "the live preview's session stays in place"
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn cancel_keeps_the_hold_guard_while_it_erases_a_kept_preview() {
-        let dir = std::env::temp_dir().join(format!(
-            "herdr-voice-preview-cancel-guard-{}",
-            std::process::id()
-        ));
-        let marker = dir.join("erase-started");
-        let release = dir.join("release-erase");
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
-        std::fs::create_dir_all(&dir).expect("scratch dir");
-        let policy = format!(
-            "if [ \"$2\" = send-keys ]; then : > {marker:?}; \
-             while [ ! -f {release:?} ]; do sleep 1; done; fi"
-        );
-        let (engine, _calls) =
-            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
-        let rig = PreviewRig::new(
-            "cancel-guard-preview",
-            &policy,
-            false,
-            false,
-            preview_keys(100),
-            fake_recognition(Err("the model file is not a model")),
-            std::sync::Arc::new(engine),
-        );
-        rig.hold(PANE_1);
-        rig.poll(2);
-        rig.release();
-        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-        wait_for_idle(&rig.runtime);
-        rig.set_box("w1:p1", "spawn worker");
-
-        let runtime = std::sync::Arc::clone(&rig.runtime);
-        let recorder = std::sync::Arc::clone(&rig.recorder);
-        let cancelling =
-            std::thread::spawn(move || answer(&request("cancel", b""), &recorder, &runtime).0);
-        wait_until_ready("the erase's herdr call to start", || marker.exists());
-        assert!(
-            matches!(
-                rig.runtime.hold.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
-            ),
-            "cancel must hold the hold guard while it erases the preview"
-        );
-        std::fs::write(&release, b"go").expect("release the erase");
-        let reply = cancelling.join().expect("cancel finishes");
-        assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
-        assert_eq!(
-            rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                erased("w1:p1", 12),
-            ]
-        );
-        std::fs::remove_dir_all(&dir).unwrap_or_default();
     }
 
     #[cfg(unix)]
@@ -12462,7 +12435,7 @@ mod tests {
             "no preview poller starts while preview is disabled"
         );
         assert!(
-            rig.runtime.preview_sessions.lock().unwrap().is_empty(),
+            !preview_has_text(&rig.runtime, None),
             "no preview session exists while preview is disabled"
         );
         rig.clock.advance(400);
@@ -12477,12 +12450,7 @@ mod tests {
             vec![vec!["pane", "send-text", "w1:p1", "Fix the worklog entry "]]
         );
         assert!(calls.lock().unwrap().is_empty());
-        assert!(
-            !recorded
-                .iter()
-                .any(|call| call.get(1).map(String::as_str) == Some("send-keys")),
-            "{recorded:?}"
-        );
+        assert!(!recorded.iter().any(|call| is_erase(call)), "{recorded:?}");
     }
 
     #[cfg(unix)]
@@ -12530,7 +12498,7 @@ mod tests {
             wait_preview_parked(&rig.preview_clock, 5);
             let mut expected = vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])];
             if replace {
-                expected.push(erased("w1:p1", 12));
+                expected.extend(looked_and_erased("w1:p1", 12));
             }
             expected.push(herdr_call(&["pane", "send-text", second_pane, "hi there"]));
             assert_eq!(rig.herdr.calls(), expected, "replace={replace}");
@@ -12591,6 +12559,7 @@ mod tests {
             "the kept preview is still tracked after a dictation elsewhere"
         );
 
+        let [marker, kept_gone] = looked_and_erased("w1:p1", 12);
         let same = request(
             "dictate",
             br#"{"focused_pane_id":"w1:p1","focused_pane_agent":"claude"}"#,
@@ -12607,11 +12576,14 @@ mod tests {
             vec![
                 herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
                 herdr_call(&["pane", "send-text", "w1:p9", "Fix the worklog entry "]),
-                erased("w1:p1", 12),
+                marker.clone(),
+                kept_gone,
+                marker,
+                erased("w1:p1", 1),
                 herdr_call(&["pane", "send-text", "w1:p1", "Second take "]),
             ]
         );
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+        assert!(!preview_has_text(&rig.runtime, None));
     }
 
     #[cfg(unix)]
@@ -12664,9 +12636,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn failed_preview_backspaces_leave_the_successfully_sent_text_for_the_final_erase() {
-        let policy = "if [ \"$2\" = send-keys ]; then \
+        let policy = "case \"$4\" in *\"$(printf '\\177')\"*) \
              printf '%s\\n' '{\"error\":{\"code\":\"pane_busy\",\"message\":\"busy\"}}'; \
-             exit 1; fi";
+             exit 1;; esac";
         let (engine, _calls) = crate::stt::tests_support::ScriptedSamples::new(&[
             Ok("spawn worker tas"),
             Ok("spawn worker tasks in"),
@@ -12684,7 +12656,7 @@ mod tests {
         rig.poll(2);
         rig.poll(3);
         rig.release();
-        let calls = wait_herdr_calls(&rig.herdr, 4);
+        let calls = wait_herdr_calls(&rig.herdr, 3);
         wait_for_idle(&rig.runtime);
         assert_eq!(
             calls,
@@ -12692,10 +12664,17 @@ mod tests {
                 herdr_call(&["pane", "send-text", "w1:p1", "spawn worker tas"]),
                 erased("w1:p1", 3),
                 erased("w1:p1", 16),
-                herdr_call(&["pane", "send-text", "w1:p1", "Fix the worklog entry "]),
-            ]
+            ],
+            "no final text is typed behind a preview that is still there"
         );
         let lines = rig.journal.0.lock().unwrap().clone();
+        assert!(
+            lines.contains(&delivery_failed_line(
+                "w1:p1",
+                "the live preview could not be erased"
+            )),
+            "{lines:?}"
+        );
         assert_eq!(
             lines
                 .iter()
@@ -12799,27 +12778,14 @@ mod tests {
     #[test]
     fn erasing_in_a_pane_never_takes_a_live_holds_preview_session() {
         for opening in [false, true] {
-            let herdr = crate::delivery::tests_support::RecordingHerdr::new(&format!(
-                "erase-live-{opening}"
-            ));
-            let (mut runtime, _clock) =
-                runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), false);
-            runtime.deliverer = std::sync::Arc::new(herdr.deliverer());
-            let deliverer = std::sync::Arc::new(crate::delivery::PreviewDeliverer::new(
-                "w1:p1",
-                std::sync::Arc::clone(&runtime.deliverer),
-            ));
-            deliverer.show("spawn worker").expect("show");
-            let journal = std::sync::Arc::new(RecordingJournal::default());
-            let session = std::sync::Arc::new(PreviewSession::new(
-                std::sync::Arc::clone(&deliverer),
-                std::sync::Arc::new(TestJournal(journal)),
-            ));
+            let runtime = fake_runtime("unused");
+            let session = new_preview_session(&runtime, "w1:p1");
+            session.show("spawn worker");
             runtime
                 .preview_sessions
                 .lock()
                 .unwrap()
-                .insert("w1:p1".to_string(), std::sync::Arc::clone(&session));
+                .insert("w1:p1".to_string(), session);
             let hold = crate::ptt::Hold {
                 target: "w1:p1".to_string(),
                 cwd: None,
@@ -12836,142 +12802,55 @@ mod tests {
             } else {
                 crate::ptt::HoldState::Live(hold)
             };
-            let before = herdr.calls();
-            erase_preview_in(&runtime, "w1:p1");
-            assert_eq!(
-                herdr.calls(),
-                before,
+            assert!(
+                preview_to_erase(&runtime, "w1:p1").is_none(),
                 "a live hold's preview is never erased by another take"
             );
-            assert!(
-                runtime
-                    .preview_sessions
-                    .lock()
-                    .unwrap()
-                    .contains_key("w1:p1"),
-                "the live preview's session stays tracked"
-            );
-            assert!(session.has_text());
         }
     }
 
     #[cfg(unix)]
     #[test]
-    fn an_erase_failure_after_a_kept_preview_is_journaled_for_the_new_action() {
-        let policy = "case \"$2\" in send-text) case \"$4\" in *\" tasks\"*) \
+    fn a_cancel_whose_erase_fails_says_so_and_claims_no_take() {
+        let policy = "case \"$4\" in *\" tasks\"*|*\"$(printf '\\177')\"*) \
              printf '%s\\n' '{\"error\":{\"code\":\"pane_busy\",\"message\":\"busy\"}}'; \
-             exit 1;; esac;; \
-             send-keys) printf '%s\\n' '{\"error\":{\"code\":\"pane_busy\",\"message\":\"busy\"}}'; \
              exit 1;; esac";
-        for mode in ["cancel", "dictate"] {
-            let (engine, _calls) = crate::stt::tests_support::ScriptedSamples::new(&[
-                Ok("spawn worker"),
-                Ok("spawn worker tasks"),
-            ]);
-            let rig = PreviewRig::new(
-                &format!("preview-reset-report-{mode}"),
-                policy,
-                false,
-                false,
-                preview_keys(100),
-                scripted_recognition(&[
-                    Err("the model file is not a model"),
-                    Ok("fix the worklog entry"),
-                ]),
-                std::sync::Arc::new(engine),
-            );
-            rig.hold(PANE_1);
-            rig.poll(2);
-            rig.poll(3);
-            rig.release();
-            wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-            wait_for_idle(&rig.runtime);
-            assert_eq!(
-                rig.journal
-                    .0
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|line| line.starts_with("preview delivery failed:"))
-                    .count(),
-                1,
-                "the hold's failed send-text is journaled once"
-            );
-            rig.set_box("w1:p1", "spawn worker");
-
-            if mode == "cancel" {
-                let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
-                assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
-            } else {
-                let dictate = request("dictate", PANE_1_AGENT);
-                assert_eq!(
-                    answer(&dictate, &rig.recorder, &rig.runtime).0,
-                    Reply::Ok("recording for w1:p1".to_string())
-                );
-                rig.feed.push_tone(1.0);
-                let (reply, _) = answer(&dictate, &rig.recorder, &rig.runtime);
-                assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
-            }
-            let lines = rig.journal.0.lock().unwrap().clone();
-            assert_eq!(
+        let (engine, _calls) = crate::stt::tests_support::ScriptedSamples::new(&[
+            Ok("spawn worker"),
+            Ok("spawn worker tasks"),
+        ]);
+        let rig = PreviewRig::new(
+            "preview-reset-report",
+            policy,
+            false,
+            false,
+            preview_keys(100),
+            fake_recognition(Err("the model file is not a model")),
+            std::sync::Arc::new(engine),
+        );
+        rig.hold(PANE_1);
+        rig.poll(2);
+        rig.poll(3);
+        rig.release();
+        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
+        wait_for_idle(&rig.runtime);
+        rig.set_box("w1:p1", "spawn worker");
+        answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
+        let lines = rig.journal.0.lock().unwrap().clone();
+        let failed: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("preview delivery failed:"))
+            .chain(
                 lines
                     .iter()
-                    .filter(|line| line.starts_with("preview delivery failed:"))
-                    .count(),
-                1,
-                "the hold's failure line is not doubled ({mode}): {lines:?}"
-            );
-            let failed_erase: Vec<&String> = lines
-                .iter()
-                .filter(|line| line.starts_with("preview erase failed:"))
-                .collect();
-            assert_eq!(
-                failed_erase.len(),
-                1,
-                "the new action's failed erase is journaled once ({mode}): {lines:?}"
-            );
-            assert!(
-                failed_erase[0].contains("pane_busy"),
-                "{mode}: {failed_erase:?}"
-            );
-            assert!(
-                !failed_erase[0].contains("the take continues"),
-                "{mode}: a new action's erase failure does not claim a take continues: {failed_erase:?}"
-            );
-            if mode == "cancel" {
-                assert!(
-                    failed_erase[0].contains("press cancel to clear it"),
-                    "{failed_erase:?}"
-                );
-                assert!(
-                    preview_has_text(&rig.runtime, Some("w1:p1")),
-                    "a failed cancel erase keeps the preview tracked"
-                );
-                assert!(
-                    rig.runtime
-                        .preview_sessions
-                        .lock()
-                        .unwrap()
-                        .get("w1:p1")
-                        .is_some_and(|session| session.has_text()),
-                    "the session stays in the map for the next cancel"
-                );
-            } else {
-                assert!(
-                    failed_erase[0].contains("any new text goes after it"),
-                    "{failed_erase:?}"
-                );
-            }
-            let calls = rig.herdr.calls();
-            assert_eq!(
-                calls
-                    .iter()
-                    .filter(|call| call.get(1).map(String::as_str) == Some("send-keys"))
-                    .count(),
-                1,
-                "the erase ran once ({mode}): {calls:?}"
-            );
-        }
+                    .filter(|line| line.starts_with("preview erase failed:")),
+            )
+            .collect();
+        assert_eq!(failed.len(), 2, "one line per action: {lines:?}");
+        assert!(failed[1].contains("pane_busy"), "{failed:?}");
+        assert!(failed[1].contains("press cancel to clear it"), "{failed:?}");
+        assert!(!failed[1].contains("the take continues"), "{failed:?}");
+        assert!(preview_has_text(&rig.runtime, Some("w1:p1")));
     }
 
     #[cfg(unix)]
@@ -13036,7 +12915,7 @@ mod tests {
         );
         assert!(rig.herdr.calls().is_empty(), "{:?}", rig.herdr.calls());
         assert!(
-            rig.runtime.preview_sessions.lock().unwrap().is_empty(),
+            !preview_has_text(&rig.runtime, None),
             "the refused hold started no preview session"
         );
 
@@ -13216,10 +13095,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            !herdr
-                .calls()
-                .iter()
-                .any(|call| call.get(1).map(String::as_str) == Some("send-keys")),
+            !herdr.calls().iter().any(|call| is_erase(call)),
             "no text was sent, so nothing is erased: {:?}",
             herdr.calls()
         );
@@ -13228,99 +13104,6 @@ mod tests {
         clock.advance(1);
         watcher.join().expect("the watcher ends");
         std::fs::remove_file(&marker).unwrap_or_default();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_kept_preview_whose_box_changed_is_left_in_place_with_one_journal_line() {
-        for (case, box_text) in [
-            ("typed-after", "spawn worker tasks"),
-            ("typed-after-more", "spawn worker and more"),
-            ("typed-after-with-a-prefix-word", "spawn worker spawn"),
-            ("cleared", ""),
-            ("replaced", "something else"),
-            ("cleared-output-ending-in-a-prefix", "wrote files"),
-        ] {
-            let (engine, _calls) =
-                crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
-            let rig = PreviewRig::new(
-                &format!("preview-changed-{case}"),
-                "",
-                false,
-                false,
-                preview_keys(100),
-                fake_recognition(Err("the model file is not a model")),
-                std::sync::Arc::new(engine),
-            );
-            rig.hold(PANE_1);
-            rig.poll(2);
-            rig.release();
-            wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-            wait_for_idle(&rig.runtime);
-            rig.set_box("w1:p1", box_text);
-            let before_calls = rig.herdr.calls();
-            let before_lines = rig.journal.0.lock().unwrap().len();
-            let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
-            assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
-            assert_eq!(
-                rig.herdr.calls(),
-                before_calls,
-                "{case}: a changed box is never backspaced into"
-            );
-            let lines = rig.journal.0.lock().unwrap().clone();
-            assert_eq!(lines.len(), before_lines + 1, "{case}: {lines:?}");
-            assert!(
-                lines.last().unwrap().contains("left in place"),
-                "{case}: one journal line says the preview was left in place: {:?}",
-                lines.last()
-            );
-            assert!(
-                !preview_has_text(&rig.runtime, None),
-                "{case}: a changed box is forgotten"
-            );
-            assert!(
-                rig.runtime.preview_sessions.lock().unwrap().is_empty(),
-                "{case}: no session is left tracking a changed box"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_kept_preview_deleted_by_hand_to_a_prefix_erases_only_the_matched_prefix() {
-        let (engine, _calls) =
-            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
-        let rig = PreviewRig::new(
-            "preview-kept-prefix",
-            "",
-            false,
-            false,
-            preview_keys(100),
-            fake_recognition(Err("the model file is not a model")),
-            std::sync::Arc::new(engine),
-        );
-        rig.hold(PANE_1);
-        rig.poll(2);
-        rig.release();
-        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-        wait_for_idle(&rig.runtime);
-        rig.set_box("w1:p1", "spawn wor");
-        let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
-        assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
-        assert_eq!(
-            rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                erased("w1:p1", 9),
-            ],
-            "only the matched prefix's graphemes are erased"
-        );
-        assert!(!preview_has_text(&rig.runtime, None));
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
-        let calls = rig.herdr.calls().len();
-        let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
-        assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
-        assert_eq!(rig.herdr.calls().len(), calls, "nothing was left to erase");
     }
 
     #[cfg(unix)]
@@ -13375,89 +13158,6 @@ mod tests {
                 .get("w1:p1")
                 .is_some_and(|session| session.has_text()),
             "the session is still tracked with its text"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_new_hold_leaves_a_kept_preview_with_text_typed_after_it_in_place() {
-        let (engine, _calls) =
-            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker"), Ok("hi there")]);
-        let rig = PreviewRig::new(
-            "preview-new-hold-changed",
-            "",
-            false,
-            false,
-            preview_keys(100),
-            fake_recognition(Err("the model file is not a model")),
-            std::sync::Arc::new(engine),
-        );
-        rig.hold(PANE_1);
-        rig.poll(2);
-        rig.release();
-        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-        wait_for_idle(&rig.runtime);
-        rig.set_box("w1:p1", "spawn worker tasks");
-        let before_lines = rig.journal.0.lock().unwrap().len();
-        rig.ptt(PANE_1);
-        wait_preview_parked(&rig.preview_clock, 4);
-        rig.clock.advance(400);
-        rig.ptt(PANE_1);
-        rig.feed.push_tone(2.0);
-        rig.preview_clock.advance(200);
-        wait_preview_parked(&rig.preview_clock, 5);
-        assert_eq!(
-            rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                herdr_call(&["pane", "send-text", "w1:p1", "hi there"]),
-            ],
-            "a changed box is not erased by the new hold's preview"
-        );
-        let lines = rig.journal.0.lock().unwrap().clone();
-        assert_eq!(lines.len(), before_lines + 1, "{lines:?}");
-        assert!(
-            lines.last().unwrap().contains("left in place"),
-            "{:?}",
-            lines.last()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_new_hold_erases_only_the_prefix_a_kept_preview_still_shows() {
-        let (engine, _calls) =
-            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker"), Ok("hi there")]);
-        let rig = PreviewRig::new(
-            "preview-new-hold-prefix",
-            "",
-            false,
-            false,
-            preview_keys(100),
-            fake_recognition(Err("the model file is not a model")),
-            std::sync::Arc::new(engine),
-        );
-        rig.hold(PANE_1);
-        rig.poll(2);
-        rig.release();
-        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-        wait_for_idle(&rig.runtime);
-        rig.set_box("w1:p1", "spawn wor");
-        rig.ptt(PANE_1);
-        wait_preview_parked(&rig.preview_clock, 4);
-        rig.clock.advance(400);
-        rig.ptt(PANE_1);
-        rig.feed.push_tone(2.0);
-        rig.preview_clock.advance(200);
-        wait_preview_parked(&rig.preview_clock, 5);
-        assert_eq!(
-            rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                erased("w1:p1", 9),
-                herdr_call(&["pane", "send-text", "w1:p1", "hi there"]),
-            ],
-            "the new hold erases only the matched prefix and types its own text"
         );
     }
 
@@ -13527,7 +13227,7 @@ mod tests {
             ]),
             std::sync::Arc::new(engine),
         );
-        rig.set_box("w1:p1", "spawn worker");
+        rig.set_box("w1:p1", "");
         rig.hold(PANE_1);
         rig.poll(2);
         rig.release();
@@ -13543,16 +13243,19 @@ mod tests {
         rig.preview_clock.advance(200);
         wait_preview_parked(&rig.preview_clock, 5);
         rig.release();
-        let calls = wait_herdr_calls(&rig.herdr, 4);
+        let calls = wait_herdr_calls(&rig.herdr, 5);
         wait_for_idle(&rig.runtime);
         assert_eq!(
             calls,
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                herdr_call(&["pane", "send-text", "w1:p9", "hi there"]),
-                erased("w1:p9", 8),
-                herdr_call(&["pane", "send-text", "w1:p9", "Fix the worklog entry "]),
+            [
+                &begun("w1:p1", "spawn worker")[..],
+                &[
+                    herdr_call(&["pane", "send-text", "w1:p9", "hi there"]),
+                    erased("w1:p9", 8),
+                    herdr_call(&["pane", "send-text", "w1:p9", "Fix the worklog entry "]),
+                ],
             ]
+            .concat()
         );
         {
             let sessions = rig.runtime.preview_sessions.lock().unwrap();
@@ -13563,7 +13266,9 @@ mod tests {
                 "the preview kept in pane A stays tracked after a hold in pane B"
             );
             assert!(
-                !sessions.contains_key("w1:p9"),
+                sessions
+                    .get("w1:p9")
+                    .is_some_and(|session| !session.has_text()),
                 "pane B's session ended with its take"
             );
         }
@@ -13572,10 +13277,10 @@ mod tests {
         let calls = rig.herdr.calls();
         assert_eq!(
             calls.last(),
-            Some(&erased("w1:p1", 12)),
+            Some(&erased("w1:p1", 13)),
             "cancel erases pane A's kept preview: {calls:?}"
         );
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+        assert!(!preview_has_text(&rig.runtime, None));
         assert!(!preview_has_text(&rig.runtime, None));
     }
 
@@ -13596,7 +13301,7 @@ mod tests {
             ]),
             std::sync::Arc::new(engine),
         );
-        rig.set_box("w1:p1", "spawn worker");
+        rig.set_box("w1:p1", "");
         assert!(!preview_has_text(&rig.runtime, None));
         rig.hold(PANE_1);
         rig.poll(2);
@@ -13635,13 +13340,14 @@ mod tests {
         let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
         assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
         assert!(!preview_has_text(&rig.runtime, None));
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+        assert!(!preview_has_text(&rig.runtime, None));
         assert_eq!(
             rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                erased("w1:p1", 12),
-            ],
+            [
+                begun("w1:p1", "spawn worker"),
+                looked_and_erased("w1:p1", 12),
+            ]
+            .concat(),
             "cancel erases every tracked pane's kept preview"
         );
     }
@@ -13798,83 +13504,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_kept_preview_pane_read_that_times_out_erases_nothing_and_journals_once() {
-        let herdr = crate::delivery::tests_support::RecordingHerdr::new("preview-read-timeout");
-        let deliverer = std::sync::Arc::new(crate::delivery::PreviewDeliverer::new(
-            "w1:p1",
-            std::sync::Arc::new(herdr.deliverer()),
-        ));
-        deliverer.show("spawn worker").expect("show");
-        let journal = std::sync::Arc::new(RecordingJournal::default());
-        let session = PreviewSession::new(
-            std::sync::Arc::clone(&deliverer),
-            std::sync::Arc::new(TestJournal(std::sync::Arc::clone(&journal))),
-        );
-        let hanging =
-            crate::delivery::tests_support::herdr_that_hangs_on("pane-read-timeout", &["pane"]);
-        let started = std::time::Instant::now();
-        let settled = session.erase_kept(
-            &hanging,
-            std::time::Duration::from_millis(200),
-            KeptEraseMode::Cancel,
-        );
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            "the pane read must be bounded"
-        );
-        assert!(
-            !settled,
-            "a read that timed out leaves the session tracked for a retry"
-        );
-        assert_eq!(
-            herdr.calls(),
-            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
-            "a timed-out read never falls through to a blind erase"
-        );
-        let lines = journal.0.lock().unwrap().clone();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(
-            lines[0].contains("reading the input box failed"),
-            "{lines:?}"
-        );
-        assert!(lines[0].contains("200 milliseconds"), "{lines:?}");
-        assert_eq!(deliverer.sent_graphemes(), 12);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_kept_preview_with_a_combining_letter_erases_its_matched_grapheme_count() {
-        let (engine, _calls) =
-            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn e\u{301}x")]);
-        let rig = PreviewRig::new(
-            "preview-prefix-combining",
-            "",
-            false,
-            false,
-            preview_keys(100),
-            fake_recognition(Err("the model file is not a model")),
-            std::sync::Arc::new(engine),
-        );
-        rig.hold(PANE_1);
-        rig.poll(2);
-        rig.release();
-        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
-        wait_for_idle(&rig.runtime);
-        rig.set_box("w1:p1", "spawn e\u{301}");
-        let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
-        assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
-        assert_eq!(
-            rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn e\u{301}x"]),
-                erased("w1:p1", 7),
-            ],
-            "a 7-grapheme prefix sends 7 backspaces, not a hardcoded count"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn a_cancel_whose_erase_fails_keeps_the_preview_tracked_for_the_next_cancel() {
         let marker = std::env::temp_dir().join(format!(
             "herdr-voice-preview-retry-marker-{}",
@@ -13882,8 +13511,8 @@ mod tests {
         ));
         std::fs::remove_file(&marker).unwrap_or_default();
         let policy = format!(
-            "if [ \"$2\" = send-keys ]; then \
-             if [ -f {marker:?} ]; then exit 0; else : > {marker:?}; exit 1; fi; fi"
+            "case \"$4\" in *\"$(printf '\\177')\"*) \
+             if [ -f {marker:?} ]; then exit 0; else : > {marker:?}; exit 1; fi;; esac"
         );
         let (engine, _calls) =
             crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
@@ -13923,15 +13552,17 @@ mod tests {
         let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
         assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
         assert!(!preview_has_text(&rig.runtime, None));
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+        assert!(!preview_has_text(&rig.runtime, None));
         assert_eq!(
             rig.herdr.calls(),
             vec![
                 herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                erased("w1:p1", 12),
-                erased("w1:p1", 12),
+                herdr_call(&["pane", "send-text", "w1:p1", "·"]),
+                erased("w1:p1", 13),
+                herdr_call(&["pane", "send-text", "w1:p1", "•"]),
+                erased("w1:p1", 14),
             ],
-            "the second cancel erases the preview the first left"
+            "the second cancel erases the preview and the marker the first left"
         );
         std::fs::remove_file(&marker).unwrap_or_default();
     }
@@ -13953,8 +13584,8 @@ mod tests {
             ]),
             std::sync::Arc::new(engine),
         );
-        rig.set_box("w1:p1", "spawn worker");
-        rig.set_box("w1:p9", "hi there");
+        rig.set_box("w1:p1", "");
+        rig.set_box("w1:p9", "");
         rig.hold(PANE_1);
         rig.poll(2);
         rig.release();
@@ -13978,16 +13609,17 @@ mod tests {
         assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
         assert_eq!(
             rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                herdr_call(&["pane", "send-text", "w1:p9", "hi there"]),
-                erased("w1:p1", 12),
-                erased("w1:p9", 8),
-            ],
+            [
+                begun("w1:p1", "spawn worker"),
+                begun("w1:p9", "hi there"),
+                looked_and_erased("w1:p1", 12),
+                looked_and_erased("w1:p9", 8),
+            ]
+            .concat(),
             "cancel erases each tracked pane's kept preview in pane order"
         );
         assert!(!preview_has_text(&rig.runtime, None));
-        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+        assert!(!preview_has_text(&rig.runtime, None));
         let reads: Vec<Vec<String>> = rig
             .pane_reader
             .calls()
@@ -14114,10 +13746,11 @@ mod tests {
         assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
         assert_eq!(
             rig.herdr.calls(),
-            vec![
-                herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]),
-                erased("w1:p1", 12),
-            ],
+            [
+                &[herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])][..],
+                &looked_and_erased("w1:p1", 12),
+            ]
+            .concat(),
             "a later cancel erases the kept preview once the box is restored"
         );
     }
@@ -14140,7 +13773,7 @@ mod tests {
             ]),
             std::sync::Arc::new(engine),
         );
-        rig.set_box("w1:p1", "spawn worker");
+        rig.set_box("w1:p1", "");
         rig.hold(PANE_1);
         rig.poll(2);
         rig.release();
