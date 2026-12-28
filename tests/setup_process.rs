@@ -24,6 +24,10 @@ use std::process::{Command, Stdio};
 #[path = "../src/script_fixture.rs"]
 mod script_fixture;
 
+/// Gives this test process a private temporary directory, removed at exit.
+#[path = "../src/test_temp_dir.rs"]
+mod test_temp_dir;
+
 /// A scratch directory holding the stand-in for herdr, the file it records
 /// what it was given in, and the configuration path the run is pointed at.
 /// Unique per test and per process, and removed when it is dropped.

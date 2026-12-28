@@ -43,6 +43,10 @@ mod settings;
 mod setup;
 mod stderr;
 mod stt;
+/// Test-only, unix-only: gives each test process its own temporary directory
+/// and removes it when the process exits.
+#[cfg(all(test, unix))]
+mod test_temp_dir;
 mod transport;
 
 use std::process::ExitCode;

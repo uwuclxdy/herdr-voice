@@ -42,6 +42,11 @@ candle-core = { version = "0.11", features = ["metal"] }
 candle-nn = { version = "0.11", features = ["metal"] }
 candle-transformers = { version = "0.11", features = ["metal"] }
 
+# Test-only: registers the exit hook that removes a test process's temporary
+# directory.
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [profile.release]
 strip = true
 lto = "thin"

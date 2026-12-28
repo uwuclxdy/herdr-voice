@@ -13,6 +13,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Gives this test process a private temporary directory, removed at exit.
+#[path = "../src/test_temp_dir.rs"]
+mod test_temp_dir;
+
 const BINARY: &str = env!("CARGO_BIN_EXE_herdr-voice");
 
 /// The daemon process and the directory it keeps its socket in; both are

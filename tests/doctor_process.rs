@@ -11,6 +11,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Gives this test process a private temporary directory, removed at exit.
+#[path = "../src/test_temp_dir.rs"]
+mod test_temp_dir;
+
 /// A scratch directory unique per test and per process, removed on drop.
 struct Scratch {
     dir: PathBuf,

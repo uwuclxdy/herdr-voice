@@ -1559,7 +1559,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_probe_answers_only_while_something_is_listening() {
-        let current = scratch("probe").parent().unwrap().join("herdr-voice");
+        // Short on purpose: with a macOS temporary directory and a retry name
+        // for the private test directory, this socket path is the longest any
+        // test binds and must stay within the 104-byte socket address limit.
+        let dir = std::env::temp_dir().join(format!("hv-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let current = dir.join("herdr-voice");
         std::fs::create_dir_all(&current).unwrap();
         let legacy = crate::transport::legacy_sibling(&current).unwrap();
         std::fs::create_dir_all(&legacy).unwrap();
