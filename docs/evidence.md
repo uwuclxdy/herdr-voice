@@ -3245,3 +3245,28 @@ The finished build, through the real daemon functions and that box: 20 of 20 pre
 The live preview without ellipses was measured on ten real recordings against a local `whisper-server`, as the words of the final transcript found in the last preview: 1748 of 1977 with the old rule, 1866 with the new one. 42 of the missing words are one stretch of one recording that the server answered with a single word twice in a row. The recordings are private and are not in the repository.
 
 Not verified: a pane narrower than 174 columns, an agent other than Claude Code, macOS and Windows.
+
+## The space ahead of a dictation in a Claude Code box
+
+Run on 2026-12-28 and 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in the same kind of isolated pane, 174 columns wide with 170 for the text. Whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server.
+
+What a marker behind the text shows, which decides the space:
+
+| In the box | The read with the marker |
+|---|---|
+| nothing, with the grey hint showing | the marker alone |
+| `NOTE` and a space | `NOTE ·`; without the marker the space does not show |
+| a line of words, full to its last column | the last word moves down together with the marker |
+| one word as long as the line, with nothing, a space or a line break behind it | the marker alone on the next line, the same in all three cases |
+
+A line of 170 columns is filled by 170 `é`, 85 `中` or 85 `😀`; `…`, `—` and curly quotes take one column.
+
+| Input | Result |
+|---|---|
+| 74 endings of the text in front without a preview, 47 with one | the space stands or is left out by the rule in all of them |
+| 30 dictations in a row, 1 to 40 words, holds and `dictate` in turn | one space between any two, 30 of 30 |
+| a preview of 520 words behind a full line, then `cancel` | the text in front exactly as it was |
+| from the end of `dictate` to the text in the box, 20 runs each | median 0.285 s, before the change 0.284 s |
+| a key sent while the marker of a take without a preview was awaited, 7 tries | the marker stayed 3 times, with the key and the text behind it |
+
+Not verified: an agent other than Claude Code, macOS and Windows.
