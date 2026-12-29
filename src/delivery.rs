@@ -119,44 +119,75 @@ pub(crate) fn deliver(
             trimmed.to_string()
         };
         let long = body.chars().count() > PIECES_OVER_CHARS;
+        let mut keys = String::new();
+        let mut space = false;
+        let mut looked: Option<Look> = None;
+        match typing.ahead {
+            Ahead::Front { space: ahead } => space = ahead,
+            Ahead::Unread => {}
+            Ahead::Look => match look_ahead(deliverer, pane, typing.read_box, &typing.timing) {
+                Ok(Some(look)) => {
+                    space = input_box::needs_space(&look.front.text, look.front.width);
+                    keys.push_str(BACKSPACE);
+                    looked = Some(look);
+                }
+                Ok(None) => {}
+                Err(why) => (typing.report)(&typing_without_look_line(pane, &why)),
+            },
+        }
+        if space {
+            keys.push(' ');
+        }
         let body = format!("{body} ");
+        let behind = looked
+            .as_ref()
+            .map_or(typing.behind, |look| look.after.as_str());
         if long {
-            type_in_pieces(deliverer, pane, &body, typing)
+            type_in_pieces(deliverer, pane, &body, typing, behind, &keys)
         } else {
-            deliverer.insert(pane, &body)
+            deliverer.insert(pane, &format!("{keys}{body}"))
         }
     }
 }
 
 /// Types `body` into `pane` in pieces, each once the box shows the one before
-/// it, because an agent folds a long text that arrives at once. A pane
-/// without a box, and what is left behind a piece that does not show, get one
-/// call.
+/// it, because an agent folds a long text that arrives at once. `prefix` goes
+/// in with the first piece. A pane without a box, and what is left behind a
+/// piece that does not show, get one call.
 fn type_in_pieces(
     deliverer: &dyn Deliverer,
     pane: &str,
     body: &str,
     typing: &Typing<'_>,
+    behind: &str,
+    prefix: &str,
 ) -> Result<(), DeliveryError> {
     if (typing.read_box)().is_none() {
-        return deliverer.insert(pane, body);
+        return deliverer.insert(pane, &format!("{prefix}{body}"));
     }
     let mut rest = body;
+    let mut first = true;
     while !rest.is_empty() {
-        let (piece, behind) = split_graphemes(rest, CALL_GRAPHEMES);
-        send_patiently(deliverer, pane, piece, &typing.timing)?;
-        rest = behind;
-        if !rest.is_empty() && !typed_shows(&body[..body.len() - rest.len()], typing) {
+        let (piece, left) = split_graphemes(rest, CALL_GRAPHEMES);
+        let keys = if first {
+            format!("{prefix}{piece}")
+        } else {
+            piece.to_string()
+        };
+        first = false;
+        send_patiently(deliverer, pane, &keys, &typing.timing)?;
+        rest = left;
+        if !rest.is_empty() && !typed_shows(&body[..body.len() - rest.len()], typing, behind) {
             return send_patiently(deliverer, pane, rest, &typing.timing);
         }
     }
     Ok(())
 }
 
-/// Waits until the box shows `typed`, everything sent so far.
-fn typed_shows(typed: &str, typing: &Typing<'_>) -> bool {
+/// Waits until the box shows `typed`, everything sent so far, ahead of `behind`.
+fn typed_shows(typed: &str, typing: &Typing<'_>, behind: &str) -> bool {
     let wait = typing.timing;
-    let shows = |shown: InputBox| shown.shows(typed, typing.behind).then_some(());
+    let shows = |shown: InputBox| shown.shows(typed, behind).then_some(());
     watch(typing.read_box, wait.show_poll, wait.show_max, shows).is_ok()
 }
 
@@ -233,6 +264,32 @@ pub(crate) struct Typing<'a> {
     /// What stands behind the cursor, as far as it is known.
     pub(crate) behind: &'a str,
     pub(crate) timing: Timing,
+    /// What the last look at the box showed, or that it has not been looked at.
+    pub(crate) ahead: Ahead,
+    /// Where a line about a failed look goes.
+    pub(crate) report: &'a dyn Fn(&str),
+}
+
+/// What the last look at the input box showed about the text ahead of the
+/// cursor, before a final text goes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ahead {
+    /// The front was looked at: its last character decides the space.
+    Front { space: bool },
+    /// No look was made for this text yet.
+    Look,
+    /// The box could not be read, so the text goes in as it is.
+    Unread,
+}
+
+/// Written when a final text goes in without a look at the box ahead: the
+/// text is typed as it is, without a space.
+fn typing_without_look_line(pane: &str, why: &str) -> String {
+    format!(
+        "typing without a look at the input box ahead: pane={}; {}",
+        pane.replace('\n', " "),
+        why.replace('\n', " ")
+    )
 }
 
 /// The waits around an input box.
@@ -328,6 +385,9 @@ struct Typed {
     markers: String,
     /// `None` until a marker has shown what stands around the cursor.
     around: Option<Around>,
+    /// The space ahead of `text` may not stand in the box: at a line's end
+    /// where the box may have cut a word, nobody can tell.
+    lead_uncertain: bool,
 }
 
 /// A change that took `removed` graphemes off `before` and typed `suffix`.
@@ -345,6 +405,12 @@ impl Typed {
     /// The preview without what stands behind it.
     fn preview(&self) -> &str {
         self.strip(&self.text)
+    }
+
+    /// The preview without the space put ahead of it.
+    fn body(&self) -> &str {
+        let preview = self.preview();
+        preview.strip_prefix(' ').unwrap_or(preview)
     }
 
     fn strip<'a>(&self, text: &'a str) -> &'a str {
@@ -404,6 +470,7 @@ impl PreviewDeliverer {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             behind: String::new(),
+            front_space: None,
         }
     }
 }
@@ -427,12 +494,17 @@ pub(crate) struct HeldPane<'a> {
     typed: MutexGuard<'a, Typed>,
     /// What the last erase found behind the cursor.
     pub(crate) behind: String,
+    /// Whether the text ahead of the cursor needs a space before a final
+    /// text, as the last erase look showed it: without the preview and its
+    /// space. `None` until a look shows the front.
+    pub(crate) front_space: Option<bool>,
 }
 
 impl HeldPane<'_> {
-    /// Whether the preview has text in the box.
+    /// Whether the preview has text in the box, or a marker of its own. A space
+    /// it left at a line's end is neither.
     pub(crate) fn has_text(&self) -> bool {
-        !self.typed.text.is_empty()
+        !self.typed.text.trim().is_empty()
     }
 
     /// Leaves whatever stands in the box to the person.
@@ -445,13 +517,24 @@ impl HeldPane<'_> {
     /// left there, and nothing was sent.
     pub(crate) fn update(&mut self, text: &str) -> Result<bool, String> {
         let mut text = crate::preview::sanitize::sanitize(text);
+        // A marker that still stands in the box is taken off by an empty text.
+        let same = self.typed.body() == text && !(text.is_empty() && self.has_text());
         // Only a look with a marker tells what an unanswered call did.
-        if self.typed.text == text || self.typed.unsure > 0 {
+        if same || self.typed.unsure > 0 {
+            // An update that leaves the preview empty leaves nothing else to
+            // track: the characters that come next look again, as the first
+            // ones did.
+            if self.typed.text.is_empty() {
+                self.forget();
+            }
             return Ok(true);
         }
-        if self.typed.preview().is_empty() && self.typed.around.is_none() {
-            if let Some(shown) = self.at.read() {
-                return self.begin(&shown, composed(&text));
+        // Without an erase right before, only a look tells what stands ahead.
+        if self.typed.preview().is_empty() && self.front_space.is_none() {
+            match self.at.read() {
+                Some(shown) => return self.begin(&shown, composed(&text)),
+                None if text.is_empty() => return Ok(true),
+                None => {}
             }
         }
         if self.typed.around.is_some() {
@@ -461,6 +544,34 @@ impl HeldPane<'_> {
         if !self.in_step() {
             return Ok(false);
         }
+        if text.is_empty() {
+            // Nothing of the preview is left: the next text looks again, as
+            // the first characters did.
+            let uncertain = usize::from(self.typed.lead_uncertain);
+            let count = self
+                .typed
+                .text
+                .graphemes(true)
+                .count()
+                .saturating_sub(uncertain);
+            self.backspace(count).map_err(|why| why.to_string())?;
+            // A space the box may hold hidden at a line's end still stands
+            // there: the next look has to know, or it would add a second one.
+            let leftover = std::mem::take(&mut self.typed.text);
+            self.forget();
+            if leftover.chars().all(|c| c == ' ') {
+                self.typed.text = leftover;
+            }
+            return Ok(true);
+        }
+        let space = if self.typed.preview().is_empty() {
+            // An erase has just looked at the box: the front it showed decides
+            // the space.
+            self.front_space == Some(true)
+        } else {
+            self.typed.text.starts_with(' ')
+        };
+        let text = if space { format!(" {text}") } else { text };
         let before = self.typed.text.clone();
         let common = common_prefix_end(&before, &text);
         let removed = before[common..].graphemes(true).count();
@@ -476,17 +587,24 @@ impl HeldPane<'_> {
     }
 
     /// Types the first characters of a preview. A marker shows what stands
-    /// around the cursor, and goes with the call that types them.
+    /// around the cursor, and goes with the call that types them. One space
+    /// goes ahead of the text when the front needs one.
     fn begin(&mut self, shown: &InputBox, text: String) -> Result<bool, String> {
         let Some(look) = self.look(shown)? else {
             // The person is typing right now: the next update looks again.
             self.forget();
             return Ok(true);
         };
-        let markers = self.markers_at_the_end(&look.front.text);
-        self.typed.around = Some(Around::of(&look.front.text, markers, &look.after));
+        let markers = self.markers_at_the_end(&look.front.text).to_string();
+        let front = &look.front.text[..look.front.text.len() - markers.len()];
+        let space = !text.is_empty() && input_box::needs_space(front, look.front.width);
+        let text = if space { format!(" {text}") } else { text };
+        // A space the previous preview left hidden at a line's end still stands
+        // there, and is this one's from now on: a second one would show.
+        let stands = space && front.ends_with('\n') && self.typed.text.starts_with(' ');
+        self.typed.around = Some(Around::of(&look.front.text, &markers, &look.after));
         let taken_off = BACKSPACE.repeat(markers.chars().count() + 1);
-        self.type_text(&(taken_off + &text), text)?;
+        self.type_text(&(taken_off + &text[usize::from(stands)..]), text)?;
         Ok(true)
     }
 
@@ -535,7 +653,11 @@ impl HeldPane<'_> {
                 self.typed.last = None;
                 true
             }
-            Err(Unseen::NoBox) => !differed,
+            Err(Unseen::NoBox) => {
+                // Nobody can tell whether the space ahead still stands there.
+                self.typed.lead_uncertain = self.typed.text.starts_with(' ');
+                !differed
+            }
             Err(Unseen::TooLate) => false,
         }
     }
@@ -544,17 +666,21 @@ impl HeldPane<'_> {
         let tail = self.typed.text[self.typed.preview().len()..].to_string();
         let mut candidates = self.typed.candidates();
         candidates[0].push_str(&tail);
-        let Some(around) = &self.typed.around else {
+        if self.typed.around.is_none() {
             // The pane showed no box when the preview began.
             let found = candidates
                 .iter()
                 .find_map(|preview| shown.whole(&Around::default(), preview, ""))?;
             self.typed.around = Some(Around::of(&shown.text, &found, ""));
+            self.typed.lead_uncertain = false;
             return Some(found);
-        };
-        candidates
+        }
+        let around = self.typed.around.as_ref()?;
+        let (found, uncertain) = candidates
             .iter()
-            .find_map(|preview| shown.in_place(around, preview))
+            .find_map(|preview| shown.in_place(around, preview))?;
+        self.typed.lead_uncertain = uncertain;
+        Some(found)
     }
 
     /// Erases the preview when it stands whole in front of the cursor, or, of a
@@ -590,6 +716,13 @@ impl HeldPane<'_> {
             .as_deref()
             .map(|found| self.typed.strip(found).to_string());
         let ours = found.unwrap_or_else(|| self.markers_at_the_end(&look.front.text).to_string());
+        let mut front = input_box::front_before(&look.front.text, &ours);
+        if look.front.scrolled && front.is_empty() {
+            // The preview fills the box and the front scrolled off it: the
+            // last look that showed the front still says what it ends in.
+            front.clone_from(&around.ahead);
+        }
+        self.front_space = Some(input_box::needs_space(&front, look.front.width));
         let mut now = Around::of(&look.front.text, &ours, &look.after);
         if look.front.scrolled && bare(&around.ahead).ends_with(&bare(&now.ahead)) {
             // An earlier look saw more of it.
@@ -597,7 +730,11 @@ impl HeldPane<'_> {
         }
         self.typed.around = Some(now);
         self.behind = look.after;
-        (self.typed.unsure, self.typed.last) = (0, None);
+        (
+            self.typed.unsure,
+            self.typed.last,
+            self.typed.lead_uncertain,
+        ) = (0, None, false);
         self.typed.text = format!("{ours}{}", look.marker);
         let all = (self.typed.text.clone(), self.typed.markers.clone());
         let count = all.0.graphemes(true).count();
@@ -690,13 +827,19 @@ impl HeldPane<'_> {
             return Ok(());
         };
         let Some(look) = self.look(&shown).map_err(|why| (why, late))? else {
-            // The person typed behind the marker in this moment.
+            // The person typed behind the marker in this moment: nothing is
+            // known of the front, so no space goes ahead of the text.
             self.typed.text.clear();
+            self.typed.lead_uncertain = false;
+            self.front_space = None;
             return Ok(());
         };
         if left(&look.front) {
             return Err((NOT_ERASED.to_string(), true));
         }
+        let ours = self.markers_at_the_end(&look.front.text);
+        let front = input_box::front_before(&look.front.text, ours);
+        self.front_space = Some(input_box::needs_space(&front, look.front.width));
         self.backspace(1).map_err(|why| (why.to_string(), false))
     }
 
@@ -710,35 +853,26 @@ impl HeldPane<'_> {
     /// the person typed behind it, so it stays where it is.
     fn look(&mut self, before: &InputBox) -> Result<Option<Look>, String> {
         let taken = |c: &char| before.text.contains(*c) || self.typed.text.contains(*c);
-        let marker = "·•¤§¶†‡"
-            .chars()
-            .chain('①'..='⓿')
-            .find(|c| !taken(c))
-            .ok_or(NOT_ERASED)?;
+        let marker = marker_for(taken).ok_or(NOT_ERASED)?;
         self.type_marker(marker).map_err(|why| why.to_string())?;
-        let wait = self.at.timing;
-        let split = |shown: InputBox| shown.split(marker);
-        let (front, after) = watch(|| self.at.read(), wait.show_poll, wait.marker_max, split)
-            .map_err(|_| NOT_ERASED)?;
+        let look = wait_for_marker(
+            || self.at.read(),
+            &self.at.timing,
+            marker,
+            self.at.timing.marker_max,
+        )
+        .map_err(|_| NOT_ERASED)?;
         // With nothing typed behind it, the marker stands in front of what is
         // known to stand there, or between texts that stood side by side.
-        let markers = self.typed.markers.as_str();
-        let own = |text: &str| bare(text).replace(|c| markers.contains(c), "");
-        let (stood, after_it) = (own(&before.text), own(&after));
-        let undisturbed = match &self.typed.around {
-            Some(around) if after_it == own(&around.behind) => true,
-            // Text ahead may still have been on its way.
-            None if stood.ends_with(&after_it) => true,
-            _ => stood.contains(&(own(&front.text[last_chars(&front.text, 24)..]) + &after_it)),
-        };
-        if !undisturbed {
+        let behind = self
+            .typed
+            .around
+            .as_ref()
+            .map(|around| around.behind.as_str());
+        if !stood_alone(&before.text, &look, behind, self.typed.markers.as_str()) {
             return Ok(None);
         }
-        Ok(Some(Look {
-            front,
-            after,
-            marker,
-        }))
+        Ok(Some(look))
     }
 
     /// Erases the preview by the count of what was typed, in a pane without a
@@ -746,16 +880,14 @@ impl HeldPane<'_> {
     pub(crate) fn erase_counted(&mut self) -> Result<(), DeliveryError> {
         self.typed.text = without_last(&self.typed.text, self.typed.unsure).to_string();
         self.typed.unsure = 0;
-        self.backspace(self.typed.text.graphemes(true).count())
+        self.typed.lead_uncertain = false;
+        // Nobody can tell whether the space ahead still stands there.
+        let count = self.typed.text.trim_start().graphemes(true).count();
+        self.backspace(count)
     }
 
     fn type_marker(&mut self, marker: char) -> Result<(), DeliveryError> {
-        let sent = send_patiently(
-            &*self.at.sender,
-            &self.at.pane,
-            marker.encode_utf8(&mut [0; 4]),
-            &self.at.timing,
-        );
+        let sent = send_marker(&*self.at.sender, &self.at.pane, marker, &self.at.timing);
         if matches!(sent, Ok(()) | Err(DeliveryError::TimedOut { .. })) {
             if sent.is_err() || self.typed.unsure > 0 {
                 self.typed.unsure += 1;
@@ -804,6 +936,86 @@ struct Look {
     /// What stands behind it.
     after: String,
     marker: char,
+}
+
+/// One character that may serve as a marker: none of `taken`.
+fn marker_for(taken: impl Fn(&char) -> bool) -> Option<char> {
+    "·•¤§¶†‡".chars().chain('①'..='⓿').find(|c| !taken(c))
+}
+
+/// Whether the box, `stood` before the marker was typed and `look` once it
+/// showed, shows the marker stood alone: nothing typed behind it and nothing
+/// changed ahead. `behind` is what is known to stand behind the cursor.
+fn stood_alone(stood: &str, look: &Look, behind: Option<&str>, markers: &str) -> bool {
+    let own = |text: &str| bare(text).replace(|c| markers.contains(c), "");
+    let (stood, after_it) = (own(stood), own(&look.after));
+    match behind {
+        Some(behind) if after_it == own(behind) => true,
+        // Text ahead may still have been on its way.
+        None if stood.ends_with(&after_it) => true,
+        _ => {
+            stood.contains(&(own(&look.front.text[last_chars(&look.front.text, 24)..]) + &after_it))
+        }
+    }
+}
+
+/// Types one marker character into `pane`.
+fn send_marker(
+    deliverer: &dyn Deliverer,
+    pane: &str,
+    marker: char,
+    timing: &Timing,
+) -> Result<(), DeliveryError> {
+    let mut buf = [0; 4];
+    send_patiently(deliverer, pane, marker.encode_utf8(&mut buf), timing)
+}
+
+/// Waits until `marker` shows in the box, at most for `limit`.
+fn wait_for_marker(
+    read_box: impl Fn() -> Option<InputBox>,
+    timing: &Timing,
+    marker: char,
+    limit: Duration,
+) -> Result<Look, Unseen> {
+    let (front, after) = watch(read_box, timing.show_poll, limit, |shown| {
+        shown.split(marker)
+    })?;
+    Ok(Look {
+        front,
+        after,
+        marker,
+    })
+}
+
+/// Looks at a box that has not been looked at: types a marker, waits at most
+/// `show_max` for it to show alone, and returns what it showed. `Ok(None)`
+/// when the pane shows no box to look at; `Err(why)` when the look failed.
+fn look_ahead(
+    deliverer: &dyn Deliverer,
+    pane: &str,
+    read_box: &dyn Fn() -> Option<InputBox>,
+    timing: &Timing,
+) -> Result<Option<Look>, String> {
+    let Some(before) = read_box() else {
+        return Ok(None);
+    };
+    let marker = marker_for(|c| before.text.contains(*c))
+        .ok_or_else(|| "the input box holds every marker character".to_string())?;
+    match send_marker(deliverer, pane, marker, timing) {
+        Ok(()) | Err(DeliveryError::TimedOut { .. }) => {}
+        Err(why) => return Err(why.to_string()),
+    }
+    let look =
+        wait_for_marker(read_box, timing, marker, timing.show_max).map_err(
+            |unseen| match unseen {
+                Unseen::NoBox => "the pane stopped showing an input box".to_string(),
+                Unseen::TooLate => "the marker did not show in the input box".to_string(),
+            },
+        )?;
+    if !stood_alone(&before.text, &look, None, "") {
+        return Err("the input box changed behind the marker".to_string());
+    }
+    Ok(Some(look))
 }
 
 /// Why a preview is still in the box, where herdr gave no reason of its own.
@@ -1219,7 +1431,8 @@ mod tests {
     use super::tests_support::{Call, FakeDeliverer};
     use super::*;
 
-    /// `deliver` of a text short enough for one call, which reads no box.
+    /// `deliver` of a text short enough for one call, whose box was not
+    /// looked at.
     fn deliver_now(
         deliverer: &dyn Deliverer,
         submit: bool,
@@ -1229,9 +1442,11 @@ mod tests {
         text: &str,
     ) -> Result<(), DeliveryError> {
         let typing = Typing {
-            read_box: &|| panic!("a short text reads no box"),
+            read_box: &|| panic!("a text with no look reads no box"),
             behind: "",
             timing: Timing::fast(),
+            ahead: Ahead::Unread,
+            report: &|_| {},
         };
         deliver(deliverer, submit, stt_tags, agent, pane, text, &typing)
     }
