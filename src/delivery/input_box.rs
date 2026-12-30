@@ -123,7 +123,7 @@ impl InputBox {
         if alone || part_of_a_word {
             return None;
         }
-        Some(self.standing(preview, start, core.len(), true).0)
+        Some(self.standing(preview, start, core.len(), true))
     }
 
     /// The beginning of `preview` that is left of it between the text ahead and
@@ -147,16 +147,12 @@ impl InputBox {
         }
         let gone = last_chars(preview, all - count);
         let start = last_chars(core, count);
-        Some(
-            self.standing(preview[..gone].trim_end(), start, core.len(), true)
-                .0,
-        )
+        Some(self.standing(preview[..gone].trim_end(), start, core.len(), true))
     }
 
     /// The preview as it stands in a box that shows the text ahead, the preview
-    /// and the text behind, or a part of that when it has scrolled. The flag
-    /// says that a leading space may not stand in the box (`lead_shown`).
-    pub(crate) fn in_place(&self, around: &Around, preview: &str) -> Option<(String, bool)> {
+    /// and the text behind, or a part of that when it has scrolled.
+    pub(crate) fn in_place(&self, around: &Around, preview: &str) -> Option<String> {
         let ahead = bare(&around.ahead);
         let end = ahead.len() + bare(preview).len();
         let all = ahead.clone() + &bare(preview) + &bare(&around.behind);
@@ -179,7 +175,7 @@ impl InputBox {
             _ => around.behind.chars().take_while(leading).count().max(1),
         };
         let typed = between.clone().count().saturating_sub(own);
-        let (found, uncertain) = Self {
+        let found = Self {
             text: core.chars().chain(between.take(typed)).collect(),
             next: next.to_string(),
             ..*self
@@ -188,7 +184,7 @@ impl InputBox {
         // Spaces at the box's end do not show: those known of are still there.
         let hidden = found.len() == found.trim_end().len();
         let known = &preview[preview.trim_end().len()..];
-        Some((found + if hidden { known } else { "" }, uncertain))
+        Some(found + if hidden { known } else { "" })
     }
 
     /// Whether some of `preview` is left where it was typed or anywhere behind:
@@ -248,15 +244,14 @@ impl InputBox {
     /// `preview` as `self.text[start..end]` shows it, with everything behind
     /// that. The box may show only its end. Inside a line the box's whitespace
     /// counts, at a line break the preview's own, unless a count has to be `sure`
-    /// not to take more than stands there. The flag says that a leading space
-    /// may not stand in the box (`lead_shown`).
-    fn standing(&self, preview: &str, start: usize, end: usize, sure: bool) -> (String, bool) {
+    /// not to take more than stands there.
+    fn standing(&self, preview: &str, start: usize, end: usize, sure: bool) -> String {
         let preview = preview.trim_end();
         let shown = &self.text[start..end];
         let hidden = last_chars(preview, bare(shown).chars().count());
         let lead = &preview[..hidden];
-        let (mut found, uncertain) = if lead.chars().any(|c| !c.is_whitespace()) {
-            (lead.to_string(), false)
+        let mut found = if lead.chars().any(|c| !c.is_whitespace()) {
+            lead.to_string()
         } else {
             self.lead_shown(start, &preview[hidden..], lead, sure)
         };
@@ -299,48 +294,46 @@ impl InputBox {
             (!cut).then_some(c)
         };
         found.extend(behind.filter_map(shown));
-        (found, uncertain)
+        found
     }
 
     /// The whitespace `preview` begins with, as the box shows it ahead of
     /// `start`: the space it shows, or one a wrap hides there. Nothing when
     /// the box shows something else, because counting one it does not show
-    /// would take a letter of the person's. The flag says that the space may
-    /// not stand in the box: the box may have cut a word at that break, where
-    /// a hidden space and one the person took out look the same, and a count
-    /// that has to be `sure` takes none.
-    fn lead_shown(&self, start: usize, rest: &str, lead: &str, sure: bool) -> (String, bool) {
+    /// would take a letter of the person's. At a break where the box may have
+    /// cut a word, a hidden space and one the person took out look the same,
+    /// and a count that has to be `sure` takes none.
+    fn lead_shown(&self, start: usize, rest: &str, lead: &str, sure: bool) -> String {
         if lead.is_empty() {
-            return (String::new(), false);
+            return String::new();
         }
         let before = &self.text[..start];
         // The space's place scrolled out of sight: it counts as it was typed,
         // like every other part of the preview nobody can see.
         if self.scrolled && before.is_empty() {
-            return (lead.to_string(), false);
+            return lead.to_string();
         }
         let spaces = before.chars().rev().take_while(|&c| c == ' ').count();
         if spaces > 0 {
             let count = spaces.min(lead.chars().filter(|&c| c == ' ').count());
-            return (" ".repeat(count), false);
+            return " ".repeat(count);
         }
         if before.ends_with('\n') && lead.contains(' ') {
             let count = lead.chars().filter(|&c| c == ' ').count();
             // One word may go on behind the break: a hidden space and one the
             // person took out look the same.
             if self.cuts_at(start - 1, rest) {
-                let known = if sure {
+                return if sure {
                     String::new()
                 } else {
                     " ".repeat(count)
                 };
-                return (known, true);
             }
             if self.wraps_at(start, rest) {
-                return (" ".repeat(count), false);
+                return " ".repeat(count);
             }
         }
-        (String::new(), false)
+        String::new()
     }
 
     /// The line of the box that ends at the break just before `start`.
