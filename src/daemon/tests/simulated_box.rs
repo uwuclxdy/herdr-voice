@@ -769,7 +769,9 @@ fn a_changed_preview_is_not_counted_when_the_box_cannot_be_read() {
 }
 
 /// The box does not show a space at its end, so the update that follows takes it
-/// for a letter of the preview.
+/// for a letter of the preview. The next answer then finds no tracked text and
+/// stops the preview after the update limit, 5 seconds under this timing; the
+/// final text still finds the preview behind that space.
 #[test]
 fn a_space_typed_while_the_preview_goes_on_leaves_with_it() {
     for typed in [" ", "   ", "\n"] {
@@ -3259,47 +3261,150 @@ fn a_preview_begun_unseen_follows_the_rules_once_a_box_shows_it() {
     assert_eq!(rig.desk.text(), "");
 }
 
-/// A preview that has stopped keeps today's outcome in a hidden box and does
-/// not wait for one.
+/// A preview that has stopped waits for a hidden box as a running one does,
+/// before the final text and on `cancel`: a box back during the wait is looked
+/// at, and one that stays away leaves the preview tracked for `cancel`.
+/// Two stopped takes wait out the 200 ms update limit and the hidden box its
+/// 120 ms wait, so the test takes over a second.
 #[test]
-fn a_stopped_preview_keeps_todays_outcome_in_a_hidden_box_without_a_wait() {
-    for way in [Way::Final, Way::CancelLive] {
-        let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
-        rig.runtime.preview_timing.box_max = Duration::from_secs(3);
+fn a_stopped_preview_waits_for_a_hidden_box() {
+    let space_take = |rig: &Rig| {
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.press(" ");
+        rig.desk.settle();
+        session.show("more words");
+        rig.desk.settle();
+        session.show("more words now");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "NOTE fmore words");
+        assert!(!session.has_text(), "the preview stopped");
+    };
+    let words_take = |rig: &Rig| {
         let session = rig.hold();
         session.show("fix it");
         rig.desk.edit(|screen| screen.type_in(" ok"));
         session.show("more words");
-        assert!(!session.has_text(), "{way:?}: stopped");
-        rig.desk.vanish_after(0);
-        let calls = held(&rig.desk.calls).len();
-        say(&mut rig, FINAL);
-        let began = std::time::Instant::now();
-        let reply = rig.go(way);
-        assert!(began.elapsed() < Duration::from_secs(2), "{way:?}: waited");
-        assert_eq!(held(&rig.desk.calls).len(), calls, "{way:?}: sent");
-        assert_eq!(rig.desk.text(), "NOTE fix it ok", "{way:?}");
-        if way == Way::Final {
-            match reply {
-                Some(Reply::Error(why)) => {
-                    assert!(
-                        why.contains("the input box changed during dictation"),
-                        "{why}"
-                    );
-                }
-                other => panic!("{way:?}: {other:?}"),
-            }
-        } else {
-            assert!(reply.is_none(), "{way:?}: {reply:?}");
-            let lines = journalled(&rig.journal);
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line == &preview_left_in_place_line(PANE)),
-                "{lines:?}"
-            );
-        }
-    }
+        assert_eq!(rig.desk.text(), "NOTE fix it ok");
+        assert!(!session.has_text(), "the preview stopped");
+    };
+    let erased_space = vec!["·".to_string(), DEL.to_string().repeat(13)];
+
+    // The final text, the box hidden for two reads with a space behind the
+    // stopped preview: the box is back in time and the text replaces it.
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
+    rig.runtime.preview_timing.box_max = Duration::from_secs(1);
+    space_take(&rig);
+    rig.desk.hide_for(2);
+    let sent = held(&rig.desk.calls).len();
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+    let mut calls = erased_space.clone();
+    calls.extend([
+        "·".to_string(),
+        DEL.to_string(),
+        " the final words ".to_string(),
+    ]);
+    assert_eq!(&held(&rig.desk.calls)[sent..], calls.as_slice());
+
+    // `cancel` of the same preview: the box is back in time and cleared.
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
+    rig.runtime.preview_timing.box_max = Duration::from_secs(1);
+    space_take(&rig);
+    rig.desk.hide_for(2);
+    let lines = journalled(&rig.journal).len();
+    let sent = held(&rig.desk.calls).len();
+    assert!(rig.go(Way::CancelLive).is_none());
+    assert_eq!(rig.desk.text(), "NOTE");
+    assert_eq!(&held(&rig.desk.calls)[sent..], erased_space.as_slice());
+    assert_eq!(&journalled(&rig.journal)[lines..], Vec::<String>::new());
+
+    // The final text, the box back with words typed in place of the space:
+    // the preview was changed, so the text is not typed.
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
+    rig.runtime.preview_timing.box_max = Duration::from_secs(1);
+    words_take(&rig);
+    rig.desk.hide_for(2);
+    let sent = held(&rig.desk.calls).len();
+    let reply = rig.finish();
+    let kept = rig.desk.dir.join("take.wav");
+    let Reply::Error(why) = reply else {
+        panic!("{reply:?}");
+    };
+    assert!(
+        why.contains("the input box changed during dictation"),
+        "{why}"
+    );
+    assert!(why.contains(FINAL), "{why}");
+    assert!(why.contains(&kept.display().to_string()), "{why}");
+    assert_eq!(rig.desk.text(), "NOTE fix it ok");
+    assert_eq!(
+        &held(&rig.desk.calls)[sent..],
+        ["·".to_string(), DEL.to_string()].as_slice()
+    );
+
+    // `cancel` with the box back and changed: the preview is left in place.
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
+    rig.runtime.preview_timing.box_max = Duration::from_secs(1);
+    words_take(&rig);
+    rig.desk.hide_for(2);
+    let lines = journalled(&rig.journal).len();
+    let sent = held(&rig.desk.calls).len();
+    assert!(rig.go(Way::CancelLive).is_none());
+    assert_eq!(rig.desk.text(), "NOTE fix it ok");
+    assert_eq!(
+        &held(&rig.desk.calls)[sent..],
+        ["·".to_string(), DEL.to_string()].as_slice()
+    );
+    assert_eq!(
+        &journalled(&rig.journal)[lines..],
+        [preview_left_in_place_line(PANE)].as_slice()
+    );
+
+    // The box stays away: nothing is sent, the reply names the preview, and
+    // `cancel` once the box is in sight clears the preview.
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
+    rig.runtime.preview_timing.box_max = Duration::from_millis(120);
+    space_take(&rig);
+    rig.desk.vanish_after(0);
+    let calls = held(&rig.desk.calls).len();
+    let lines = journalled(&rig.journal).len();
+    let reply = rig.finish();
+    let kept = rig.desk.dir.join("take.wav");
+    let Reply::Error(why) = reply else {
+        panic!("{reply:?}");
+    };
+    assert!(why.contains(crate::delivery::NOT_ERASED), "{why}");
+    assert!(why.contains(FINAL), "{why}");
+    assert!(why.contains(&kept.display().to_string()), "{why}");
+    assert_eq!(held(&rig.desk.calls).len(), calls, "sent");
+    assert_eq!(rig.desk.text(), "NOTE fmore words");
+    let toasts = held(&rig.desk.toasts);
+    assert!(!toasts.is_empty(), "{toasts:?}");
+    assert!(
+        toasts
+            .iter()
+            .all(|toast| toast.contains(PANE) && toast.contains(crate::delivery::NOT_ERASED)),
+        "{toasts:?}"
+    );
+    let added = &journalled(&rig.journal)[lines..];
+    assert!(
+        added
+            .iter()
+            .any(|line| line.starts_with("preview not erased: pane=w1:p1;")),
+        "{added:?}"
+    );
+    assert!(
+        added
+            .iter()
+            .any(|line| line.starts_with("delivery failed: pane=w1:p1")
+                && line.contains(crate::delivery::NOT_ERASED)),
+        "{added:?}"
+    );
+    drop(std::fs::remove_file(rig.desk.dir.join("reads")));
+    rig.cancel();
+    assert_eq!(rig.desk.text(), "NOTE", "cancel");
 }
 
 /// An empty answer sends nothing, reads nothing, stops nothing, and the first
@@ -3401,7 +3506,7 @@ fn an_update_that_replaces_words_is_one_call() {
 /// old words. Each refused call waits out the timing's one-second retry grace.
 #[test]
 fn a_refused_update_leaves_the_old_words_and_the_next_update_and_final_go_on() {
-    // N2: the call for `more` is refused; the next answer goes on from the old words.
+    // A refused call for `more`: the next answer goes on from the old words.
     let rig = Rig::new("NOTE", 60, 20);
     let session = rig.hold();
     session.show("fix it");
@@ -3484,11 +3589,12 @@ fn a_refused_batch_of_a_long_erasure_leaves_its_prefix() {
     }
 }
 
-/// N3 and N4 of the review: a refused first call followed by an empty answer,
-/// and a full line with a failed read and empty answers before `again`.
+/// A refused first call followed by an empty answer, and a full line with a
+/// failed read and empty answers before `again`, leave the marker and the
+/// space ahead whole.
 #[test]
-fn the_review_inputs_leave_the_marker_and_the_space_ahead_whole() {
-    // N3: the first call with `you` is refused, an empty answer follows.
+fn refused_calls_and_empty_answers_leave_the_marker_and_the_space_ahead_whole() {
+    // The first call with `you` is refused, an empty answer follows.
     let mut rig = Rig::new("NOTE", 60, 20);
     let session = rig.hold();
     let mut once = true;
@@ -3509,7 +3615,7 @@ fn the_review_inputs_leave_the_marker_and_the_space_ahead_whole() {
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
     assert_eq!(rig.desk.text(), "NOTE the final words ");
 
-    // N4: a word that fills its line, empty answers and a failed read.
+    // A word that fills its line, empty answers and a failed read.
     let front = "a".repeat(24);
     let rig = Rig::new(&front, 24, 20);
     let session = rig.hold();
@@ -3866,4 +3972,325 @@ fn a_long_final_text_of_multi_character_graphemes_is_not_folded() {
     let reply = rig.deliver();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
     assert_eq!(rig.desk.text(), format!("{BEFORE}{long} "));
+}
+
+/// An update takes a read of the box as in step only when it shows the text it
+/// tracks: a box that still works off the last erase does not make the next
+/// answer erase the person's text, and a space the person typed behind the
+/// preview still lets an answer that only adds words in. Each slow row waits
+/// out a 200 ms lag on the box's calls with backspaces.
+#[test]
+fn an_update_takes_only_a_read_of_the_tracked_text_and_a_typed_space_still_lets_an_add_in() {
+    for (before, width, first, second, third, after, end) in [
+        (
+            "KEEP ALL",
+            60,
+            "fix the the bug",
+            "fix the bug",
+            "please look at it",
+            "KEEP ALL please look at it",
+            "KEEP ALL the final words ",
+        ),
+        (
+            "NOTE OK",
+            60,
+            "fix it now",
+            "fix it",
+            "more words",
+            "NOTE OK more words",
+            "NOTE OK the final words ",
+        ),
+        (
+            "KEEP ALL",
+            20,
+            "fix the the bug",
+            "fix the bug",
+            "please look at it",
+            "KEEP ALL please look at it",
+            "KEEP ALL the final words ",
+        ),
+    ] {
+        let case = format!("{before:?} {width}: {second:?}");
+        let rig = Rig::new(before, width, 20);
+        let session = rig.hold();
+        session.show(first);
+        rig.desk.settle();
+        rig.desk
+            .lag(|keys| if keys.contains(DEL) { 200 } else { 0 });
+        session.show(second);
+        session.show(third);
+        rig.desk.settle();
+        rig.desk.lag(|_| 0);
+        assert_eq!(rig.desk.text(), after, "{case}");
+        assert!(session.has_text(), "{case}: the preview stopped");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{case}: {reply:?}");
+        assert_eq!(rig.desk.text(), end, "{case}: final");
+    }
+
+    // A space typed behind the preview does not show, and an answer that only
+    // adds words still goes in behind it.
+    let rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.press(" ");
+    rig.desk.settle();
+    session.show("fix it now");
+    assert_eq!(rig.desk.text(), "NOTE fix it  now");
+    assert!(session.has_text());
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+}
+
+/// An answer that differs from a seen preview only in its spaces is not sent:
+/// nothing is read or sent, the preview goes on, and the next answer with
+/// another letter in it brings the new spaces.
+#[test]
+fn an_answer_that_only_changes_spaces_of_a_seen_preview_is_not_sent() {
+    for (width, first, second, third, end) in [
+        (
+            60,
+            "the web site",
+            "the website",
+            "the website is down",
+            "NOTE the website is down",
+        ),
+        (
+            60,
+            "the website",
+            "the web site",
+            "the web site is down",
+            "NOTE the web site is down",
+        ),
+        (
+            12,
+            "the web site",
+            "the website",
+            "the website is down",
+            "NOTE the website is down",
+        ),
+        (
+            12,
+            "the website",
+            "the web site",
+            "the web site is down",
+            "NOTE the web site is down",
+        ),
+    ] {
+        for slow in [false, true] {
+            let timing = if slow {
+                Timing::patient()
+            } else {
+                Timing::hasty()
+            };
+            let rig = Rig::with(Screen::new("NOTE", width, 20), timing);
+            if slow {
+                rig.desk
+                    .lag(|keys| if keys.contains(DEL) { 200 } else { 0 });
+            }
+            let session = rig.hold();
+            let case = format!("{width} slow={slow}: {first:?} -> {second:?}");
+            session.show(first);
+            rig.desk.settle();
+            assert_eq!(rig.desk.text(), format!("NOTE {first}"), "{case}");
+            let (calls, reads) = (held(&rig.desk.calls).len(), rig.desk.reads());
+            session.show(second);
+            rig.desk.settle();
+            assert_eq!(rig.desk.text(), format!("NOTE {first}"), "{case}: box");
+            assert_eq!(held(&rig.desk.calls).len(), calls, "{case}: call");
+            assert_eq!(rig.desk.reads(), reads, "{case}: read");
+            assert!(session.has_text(), "{case}: the preview stopped");
+            session.show(third);
+            rig.desk.settle();
+            rig.desk.lag(|_| 0);
+            assert_eq!(rig.desk.text(), end, "{case}: third");
+        }
+    }
+}
+
+/// A space typed behind the preview does not show. An answer that replaces
+/// words goes in, and its backspaces take the space with the preview's letters;
+/// the answer after finds no tracked text, leaves the box alone and stops the
+/// preview after the update limit, 200 ms here; the final text still finds the
+/// preview behind that one space.
+#[test]
+fn a_space_taken_by_the_previews_backspaces_stops_the_preview_and_the_final_text_replaces_it() {
+    let rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty());
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.press(" ");
+    rig.desk.settle();
+    session.show("more words");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fmore words");
+    assert!(session.has_text(), "the preview goes on");
+    let calls = held(&rig.desk.calls).len();
+    session.show("more words now");
+    assert_eq!(rig.desk.text(), "NOTE fmore words", "the second answer");
+    assert_eq!(held(&rig.desk.calls).len(), calls, "the second answer sent");
+    assert!(!session.has_text(), "the preview stopped");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+}
+
+/// Before the preview was seen in a box, an answer that only changes its
+/// spaces is sent like any other; once seen, it is left alone, also while the
+/// box is hidden.
+#[test]
+fn a_space_only_answer_is_sent_in_a_pane_without_a_box_and_skipped_in_a_hidden_one() {
+    let mut screen = Screen::new("", 60, 20);
+    screen.shell = Some("$ ls\nsrc  tests\n".to_string());
+    let rig = Rig::with(screen, Timing::patient());
+    let session = rig.hold();
+    session.show("the web site");
+    assert_eq!(rig.desk.text(), "the web site");
+    let calls = held(&rig.desk.calls).len();
+    session.show("the website");
+    assert_eq!(rig.desk.text(), "the website");
+    assert_eq!(
+        &held(&rig.desk.calls)[calls..],
+        [format!("{}{}", DEL.to_string().repeat(5), "site")],
+        "the answer went in"
+    );
+
+    let rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    session.show("the web site");
+    assert_eq!(rig.desk.text(), "NOTE the web site");
+    rig.desk.vanish_after(0);
+    let (calls, reads) = (held(&rig.desk.calls).len(), rig.desk.reads());
+    session.show("the website");
+    assert_eq!(rig.desk.text(), "NOTE the web site");
+    assert_eq!(held(&rig.desk.calls).len(), calls, "sent while hidden");
+    assert_eq!(rig.desk.reads(), reads, "read while hidden");
+    assert!(session.has_text(), "the preview stopped");
+}
+
+/// A take that ends right after a word was dropped, split or joined in a box
+/// that shows only its last lines: the person's text stands whole. A final
+/// text that cannot tell the preview is held back and reported.
+#[test]
+fn a_split_join_or_dropped_word_ending_a_take_in_a_scrolled_box_keeps_the_persons_text_whole() {
+    let split = "please look at the website and the readme and the website";
+    let joined = "please look at the web site and the readme and the website";
+    for (first, second, before_final, end) in [
+        (split, joined, split, None),
+        (joined, split, joined, None),
+        (
+            "fix the the bug",
+            "fix the bug",
+            "fix the bug",
+            Some("NOTE the final words "),
+        ),
+    ] {
+        let rig = Rig::new("NOTE", 12, 1);
+        let session = rig.hold();
+        session.show(first);
+        rig.desk.settle();
+        session.show(second);
+        rig.desk.settle();
+        assert_eq!(
+            rig.desk.text(),
+            format!("NOTE {before_final}"),
+            "{first:?} -> {second:?}: box before the final text"
+        );
+        let reply = rig.finish();
+        match end {
+            Some(end) => {
+                assert!(matches!(reply, Reply::Ok(_)), "{first:?}: {reply:?}");
+                assert_eq!(rig.desk.text(), end, "{first:?}: final");
+            }
+            None => {
+                let kept = rig.desk.dir.join("take.wav");
+                let refused = Reply::Error(format!(
+                    "could not deliver to {PANE} (the input box changed during dictation) — \
+                     the take is kept at {}; text: {FINAL}",
+                    kept.display()
+                ));
+                assert_eq!(reply, refused, "{first:?}: the final text is held back");
+                assert_eq!(
+                    rig.desk.text(),
+                    format!("NOTE {first}"),
+                    "{first:?}: the person's text"
+                );
+            }
+        }
+    }
+}
+
+/// The first answer of a new hold still replaces a preview kept from an earlier
+/// take, also when it differs from it only in its spaces.
+#[test]
+fn the_first_answer_of_a_new_hold_replaces_a_kept_preview_even_when_only_spaces_change() {
+    for (kept, first) in [
+        ("the web site", "the website"),
+        ("the website", "the web site"),
+    ] {
+        let case = format!("{kept:?} -> {first:?}");
+        let rig = Rig::new("NOTE", 60, 20);
+        rig.hold().show(kept);
+        rig.fail();
+        let session = rig.hold();
+        session.show(first);
+        assert_eq!(rig.desk.text(), format!("NOTE {first}"), "{case}");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{case}: {reply:?}");
+        assert_eq!(rig.desk.text(), "NOTE the final words ", "{case}: final");
+    }
+}
+
+/// A scrolled box that still shows the text from before an erase is read
+/// again, so a word the server joined and one it changed out of sight cost the
+/// person no letter. Once the box has the erase and the preview is up to date,
+/// the next answers go in. Each slow row waits out a 200 ms lag on the
+/// backspaces.
+#[test]
+fn a_scrolled_box_that_shows_the_text_before_an_erase_is_read_again() {
+    let rig = Rig::new("NOTE", 24, 1);
+    let session = rig.hold();
+    session.show("fix the the parser then open the web site");
+    rig.desk.settle();
+    rig.desk
+        .lag(|keys| if keys.contains(DEL) { 200 } else { 0 });
+    session.show("fix the the parser then open the website");
+    session.show("fix the parser then open the website");
+    session.show("fix the parser then open the website now please and run the tests");
+    rig.desk.settle();
+    rig.desk.lag(|_| 0);
+    assert_eq!(
+        rig.desk.text(),
+        "NOTE fix the parser then open the website now please and run the tests"
+    );
+    assert!(session.has_text(), "the preview stopped");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+
+    // The box shows the erase with its spaces; nobody typed.
+    let rig = Rig::new("NOTE", 24, 1);
+    let session = rig.hold();
+    session.show("fix the the parser then open the web site");
+    rig.desk.settle();
+    rig.desk
+        .lag(|keys| if keys.contains(DEL) { 200 } else { 0 });
+    session.show("fix the parser then open the website");
+    rig.desk.settle();
+    session.show("fix the parser then open the website now");
+    rig.desk.settle();
+    session.show("fix the parser then open the web page now");
+    rig.desk.settle();
+    session.show("fix the parser then open the web page now please");
+    rig.desk.settle();
+    rig.desk.lag(|_| 0);
+    assert!(session.has_text(), "the preview stopped");
+    assert_eq!(
+        rig.desk.text(),
+        "NOTE fix the parser then open the web page now please"
+    );
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
 }

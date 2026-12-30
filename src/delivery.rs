@@ -419,7 +419,7 @@ struct Rewrite {
     suffix: String,
 }
 
-/// So many spaces at the box's end an update allows for.
+/// So many spaces at the box's end a look with a marker allows for.
 const UNSEEN_SPACES: usize = 8;
 
 impl Typed {
@@ -555,6 +555,11 @@ impl HeldPane<'_> {
         // While a call that timed out is unanswered, nothing more is sent:
         // only a look with a marker tells which of the two texts stands there.
         if self.typed.body() == text || self.typed.unsure > 0 || self.typed.pending.is_some() {
+            return Ok(true);
+        }
+        // A seen preview keeps its spaces: an answer that only changes them
+        // cannot be told from the first where a line ends.
+        if self.typed.around.is_some() && bare(self.typed.body()) == bare(&text) {
             return Ok(true);
         }
         // Without an erase right before, only a look tells what stands ahead.
@@ -702,21 +707,23 @@ impl HeldPane<'_> {
     }
 
     fn in_place(&mut self, shown: &InputBox) -> Option<String> {
-        let tail = self.typed.text[self.typed.preview().len()..].to_string();
-        let mut candidates = self.typed.candidates();
-        candidates[0].push_str(&tail);
+        // An update allows for no space the box does not show: only the
+        // tracked text can prove the box keeps what the preview left there.
+        let tracked = &self.typed.text;
         if self.typed.around.is_none() {
             // The pane showed no box when the preview began.
-            let found = candidates
-                .iter()
-                .find_map(|preview| shown.whole(&Around::default(), preview, ""))?;
+            let found = shown.whole(&Around::default(), tracked, "")?;
             self.typed.around = Some(Around::of(&shown.text, &found, ""));
             return Some(found);
         }
         let around = self.typed.around.as_ref()?;
-        candidates
-            .iter()
-            .find_map(|preview| shown.in_place(around, preview))
+        let found = shown.in_place(around, tracked)?;
+        // The end of the box alone can still show the text from before the
+        // last erase: other spaces than the tracked ones give that away. The
+        // box hides the space ahead at a line break and its spaces before the
+        // text behind are not the preview's.
+        let old = shown.scrolled && self.typed.last.is_some() && found.trim() != tracked.trim();
+        (!old).then_some(found)
     }
 
     /// Erases the preview when it stands whole in front of the cursor, or, of a

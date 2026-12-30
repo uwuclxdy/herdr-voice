@@ -1544,7 +1544,7 @@ impl PreviewSession {
     /// pane shows no box; a seen live preview waits for one to show.
     fn erase(&self, pane: &mut HeldPane<'_>, live: bool, checked: bool) -> Erased {
         let stopped = self.stopped.load(Ordering::SeqCst);
-        let ended = if live && !stopped && pane.is_seen() {
+        let ended = if live && pane.is_seen() {
             pane.erase(live, checked, true)
         } else {
             match pane.erase(live, checked, false) {
