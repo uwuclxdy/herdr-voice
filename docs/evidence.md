@@ -3270,3 +3270,23 @@ A line of 170 columns is filled by 170 `é`, 85 `中` or 85 `😀`; `…`, `—`
 | a key sent while the marker of a take without a preview was awaited, 7 tries | the marker stayed 3 times, with the key and the text behind it |
 
 Not verified: an agent other than Claude Code, macOS and Windows.
+
+## No erase in a hidden box, and one call for an update
+
+Run on 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide; whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server.
+
+`ctrl+o` (the transcript view) replaces the input box, so a read of the box finds none; closing it brings the box back with its text. `ctrl+r` (the search) and the model picker do the same, measured the same day and version. With the transcript view open at the end of a recording, the old program sent its backspaces and final text into that view: the box kept the preview (`NOTE fix0 the1 header2 so3 agents4 check5`), the text was nowhere, and the journal said `delivering` and nothing else. The new program waited 5 seconds for the box and sent nothing: the box still held the preview, and 5.6 seconds after the end press the journal held `preview not erased: pane=w2:p1; the pane shows no input box; the preview was left in place — clear the box by hand if it is still there` and `delivery failed: pane=w2:p1 reason=the live preview could not be erased`. A `cancel` after the box was back left `NOTE`. With the box hidden after `NOTE fix0 the1 header2` was shown, `cancel` sent nothing, journaled `preview not erased` for the waited box, and kept the preview tracked; a second `cancel` with the box back left `NOTE`. With nothing typed, the box was hidden after `NOTE fix0` and brought back before `say 2 2`: the next words gave `NOTE fix0 the1 header2 so3`, and the final text was `NOTE fix0 the1 header2 so3 ` with its trailing space.
+
+A combined call, one `herdr pane send-text`:
+
+| Input | Box |
+|---|---|
+| 1, 4, 40, 200 and 250 backspaces followed by `more`, `a whole new sentence, and then some.` or `it’s “ok” žž 漢` (up to 36 new characters, ASCII and other text) | exactly the new text, 75 of 75 |
+| 256 backspaces and 790 new characters | text, 3 of 3 |
+| 256 backspaces and 810 new characters | `[Pasted text]`, 3 of 3 |
+| 790 new characters alone | text, 3 of 3 |
+| 810 new characters alone | `[Pasted text]`, 3 of 3 |
+
+Backspaces do not count towards the length from which Claude Code folds a call: 256 of them with 790 new characters arrived as text and with 810 as `[Pasted text]`, 3 of 3 each, as 790 and 810 alone do.
+
+Not verified: an agent other than Claude Code, macOS and Windows.
