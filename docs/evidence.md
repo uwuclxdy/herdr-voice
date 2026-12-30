@@ -3290,3 +3290,27 @@ A combined call, one `herdr pane send-text`:
 Backspaces do not count towards the length from which Claude Code folds a call: 256 of them with 790 new characters arrived as text and with 810 as `[Pasted text]`, 3 of 3 each, as 790 and 810 alone do.
 
 Not verified: an agent other than Claude Code, macOS and Windows.
+
+## A word the server takes back, and answers that only change spaces
+
+Run on 2026-12-30 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr, with a pipe as the microphone and a recognition server that answers each preview request with the next text of a script. The program before the change ran the same script.
+
+| Behind `KEEP ALL`, one answer after the other | Box at the end of the take, before and after the change |
+|---|---|
+| `fix the the bug`, `fix the bug`, `please look at it` | `KEEP ALL Please look at it ` |
+| `the web site`, `the website`, `the website is down`, and the other way round | the last text, whole |
+| `yes, fix it`, `yes fix it`, `yes fix it now` | `KEEP ALL Yes fix it now ` |
+
+52 takes with the change and 21 without it lost no typed letter and no final text, half of them with 1500 characters ahead and 8 busy processes beside it. The box then took 110 to 200 ms for a change, less than the 750 ms between two answers, so the old program's fault did not show here: it needs a box slower than that, and only the simulated box showed it. With a slow simulated box, a letter typed ahead was gone in 72 of 6000 random takes before the change and in none with it. Counted once more after the final text, it was gone in 96 of 6000 before the change and in none with it. In 4000 more takes, made so that a word is joined or split and another one changes in a box that shows only its last lines, none lost a letter with the change.
+
+With the change, an answer that only moved a space made no read and no `send-text` (4 of 4). A space typed behind the running preview, then an answer that replaced words, left `NOTE fmore words`, the next answer sent nothing, and the final text was whole. Ten dictations in a row into one box, one cancelled, one with `ctrl+o` open for a second and one with a space typed into it, left every typed word and every final text.
+
+A preview that stands still and a box hidden by `ctrl+o` as the recording ends, one run each with the change:
+
+| Typed behind `fix it` | The box comes back | Box in the end |
+|---|---|---|
+| a space | after 2 seconds | `NOTE More words now ` |
+| ` ok` | after 2 seconds | `NOTE fix it ok`; the text was not typed, `the input box changed during dictation` |
+| a space | after 8 seconds | `NOTE fmore words`; the text was not typed, `the live preview could not be erased`; a `cancel` then left `NOTE` |
+
+Not verified: a real box slower than 750 ms, an agent other than Claude Code, macOS and Windows.
