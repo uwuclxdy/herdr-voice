@@ -295,7 +295,7 @@ What stands in the box because of the preview stays tracked until it is gone: th
 
 An accepted backspace is not yet worked off. Before a final text the box is read until it no longer shows the preview, for 60 seconds at most, and then a second marker behind the backspaces shows that all of them are done. When the whole preview or 24 characters of its beginning still stand there, the box ignored them and the erase has failed. Anything less is the person's, who may type meanwhile, or a letter left over by a space that could not be seen: the final text goes behind it. The second marker comes off right before the final text. It is typed only once the preview looks gone, because words typed behind it would keep it in the box. For `cancel` and a new hold's first update the daemon waits only until the box loses the first marker, for 5 seconds.
 
-A pane that has had a preview keeps one deliverer with one lock for as long as the daemon runs, held from the wait for a box and the look to the last call that follows from it, the final text included. A new hold, `cancel` and a delivery in the same pane wait for each other there, and no other lock of the daemon is held meanwhile. A pane that never had one needs no lock, because the daemon refuses a new recording and `cancel` while a take is delivered.
+A pane that has had a take keeps one deliverer with one lock for as long as the daemon runs, held from the wait for a box and the look to the last call that follows from it, the final text included. A new hold, `cancel` and a delivery in the same pane wait for each other there, and no other lock of the daemon is held meanwhile but, for a moment, that of the texts waiting for a box. While `cancel` waits for a hidden box it lets the pane go between two reads, and a new hold may take it over.
 
 After a failed erase the final text is not typed, because it would land in the middle of the preview: the reason is `the live preview could not be erased`, the preview stays tracked, and the toast says that `cancel` clears it. A seen live preview whose box stays hidden for the whole wait fails the same way, after its journal line that the preview was not erased names why there was no box. A final text that is not typed is a failed delivery like any other: the `delivery failed` journal line, a reply with the text, the toast, the take kept, and nothing submitted.
 
@@ -305,11 +305,40 @@ When a take fails before its delivery, the preview stays in the box, and the jou
 
 `cancel` goes through every tracked preview, by the columns above. One whose erase fails stays tracked for the next `cancel`, and one that a newer hold took over is left to that hold.
 
-With no preview text and no marker of one in its pane (`dictate` without a kept preview, preview off, a hold too short to show any), an inserted final text gets a look of its own, because the box hides the spaces at the end of a line until a marker stands behind them. The call that types the text, or its first piece, takes the marker off. This look never keeps the text out of the box: when herdr refuses the marker, the marker does not show in time, the box goes away meanwhile, or the person types more than whitespace behind the marker, the text is typed without the space ahead, and one journal line says why: `typing without a look at the input box ahead: pane=<pane>; <why>`. A marker left in the box this way stays there, and `cancel` does not clear it. A pane that shows no box gets no marker and no such line.
+With no preview text and no marker of one in its pane (`dictate` without a kept preview, preview off, a hold too short to show any), an inserted final text gets a look of its own, because the box hides the spaces at the end of a line until a marker stands behind them. The call that types the text, or its first piece, takes the marker off. This look never keeps the text out of the box: when herdr refuses the marker, the marker does not show in time, the box goes away meanwhile, or the person types more than whitespace behind the marker, the text is typed without the space ahead, and one journal line says why: `typing without a look at the input box ahead: pane=<pane>; <why>`. A marker left in the box this way stays there, and `cancel` does not clear it. A pane that shows no box gets no such marker and no such line.
 
 When the call that types a preview's first characters or a final text takes the marker off, a character typed since the read that showed the marker is lost to the backspace and the marker stays, and a Backspace pressed then costs the character in front of the marker. An arrow key pressed while the marker is awaited, or a space, a line break or a character that repeats the end of the box typed then, goes unnoticed, because the box looks as if the text behind the marker had always stood there. An input box that ignores backspaces keeps the marker.
 
 A hold shorter than `min_hold_ms` never writes into the box, never reads it for a kept preview and never erases.
+
+### A Claude Code pane without an input box
+
+Claude Code replaces its input box with its transcript view, its model picker and its permission prompts. Those swallow a sent text, and a text that is only `1` answers a permission prompt. Its history search and its question dialogs replace the box too, but hold a text field the person may be dictating into. So a take whose pane had the agent `claude` when it began first asks whether the screen has a place to type, and what follows comes before the rules above. Every other take goes by those alone.
+
+| The screen | Place to type |
+|---|---|
+| shows the input box | the box |
+| shows none, and the take's own preview is already in the box | none: the words belong into that box and wait for it |
+| shows none otherwise | asked for with a probe: a marker that stands nowhere on the screen is typed. When it shows within 1 second, the marker is taken off with one backspace. Where it shows in an input box, the box is the place; else the screen has a text field, and the take goes on there as in a pane without a box |
+| cannot be read for 1 second | none, and it is not probed |
+
+A take probes at most twice, before its first preview text and before its final text. That a screen changed says nothing, because a permission prompt has a spinner. A marker that did not show gets no backspace: the screen swallowed it, and with the input box back by then the backspace would take a letter of the person's. One that shows later than 1 second stays.
+
+A preview that went into a text field is forgotten once the input box shows again. It is never looked for in that box, whose text can read the same. When the person answers a question dialog while still dictating into it, the new words of the next preview answers go to the screen that follows; the final text asks for its place again.
+
+While there is no place, nothing of the take is sent: no preview, no final text, no backspace. Each call into the input box reads the box right before it, so a box that goes out of sight after the first look counts too. The first time, a toast says that the dictation is still active; for a closed pane the final text says so instead. The recording goes on, and each further preview answer looks again. A final text that finds no place **waits**: the journal gets its `delivering` line and one that it waits, the recording is kept, the take ends without a failure, `dictate` answers that the text waits for the input box, and new recordings begin in any pane.
+
+One thread looks after the waiting texts. It sleeps while there are none, and otherwise reads the pane of the first one of each pane once a second, without a probe. Once the input box shows, the text goes in the way it would have at the end of its take, its own preview erased first. What stops it then, such as words typed behind the preview, makes it a failed delivery. A pane's waiting texts go in in the sequence they were dictated in, and before any preview or final text of a later take there.
+
+| What happens to a waiting text | What follows |
+|---|---|
+| `cancel` | the waiting texts of every pane are dropped before it answers, each with a journal line that names its recording. Their previews are erased, after at most 5 seconds of waiting for the boxes of all panes together, or stay tracked |
+| its pane is closed (herdr answers `pane_not_found`; any other failed read is read again) | a failed delivery: `the pane is closed` |
+| the box goes out of sight again before anything of the text was typed | it goes on waiting |
+| the box goes out of sight behind the first piece of a long text | a failed delivery: `the pane stopped showing an input box`. The rest is not sent |
+| the daemon stops | the text is in the journal and nowhere else; the stop does not wait for it |
+
+There is no limit on the wait, because a limit would throw the words away while the person reads a long transcript. The price is that they can appear in the box an hour later.
 
 ### Preview
 
@@ -333,7 +362,7 @@ The words of the answer that repeat the end of the committed text are removed, c
 
 A request that fails or exceeds its bound leaves the display on its last text and the take goes on; the failure is written to the journal once per take. An answer that cleans to nothing sends nothing and reads nothing: the box keeps the last words and the preview goes on.
 
-Nothing polls while no take is recording, and a preview adds no long-lived process and no thread beyond the one poller of a live hold; its keystrokes reach the pane through the same bounded herdr calls as delivery (section 4, "Delivery").
+Nothing polls while no take is recording and no text waits for its input box, and a preview adds no long-lived process and no thread beyond the one poller of a live hold; its keystrokes reach the pane through the same bounded herdr calls as delivery (section 4, "Delivery").
 
 ### Bounds on outward calls
 
@@ -351,10 +380,10 @@ becomes a message and not a thread that never returns.
 | the preview request, while a hold records | 2 seconds; 16 seconds for the rest of the take once one timed out, so a slow server gets to answer | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
 | `herdr pane send-text` with the preview's text, its backspaces or the marker | 10 seconds; a call with backspaces, the marker, or a piece of a long text, when the pane's full queue refuses it, is tried again for 5 seconds | During the take, one journal line per take, and the take goes on; after a call that timed out, nothing more is sent for that preview, no further update either, until the erase at the end of the take or `cancel` looks with a marker (an unseen preview's erase by count takes no more than the shorter of the two texts). Before the final text, the text is not typed and the delivery fails; with no preview text in the pane, a refused marker costs only the space ahead, with one journal line, and one that timed out is waited for as if herdr had taken it. A call refused because the queue is full leaves the box and what is tracked as the calls before it left them. On `cancel`, a journal line, and the preview stays tracked |
 | a marker showing in the box | 30 seconds; 5 seconds before a final text with no preview text in its pane | The erase has failed, as in the row above; at a take's start the preview types nothing and the next update tries again; with no preview text in the pane, the final text is typed without the space ahead, with one journal line |
-| an erase waiting for a box a seen live preview should be erased from | 5 seconds, one read every 100 ms, the time of the first read included, and a read under way when they end is waited for | Nothing is erased, and the row for no box in section 4, "Delivery", says what follows |
+| an erase waiting for a box a seen live preview should be erased from | 5 seconds, one read every 100 ms, the time of the first read included, and a read under way when they end is waited for; `cancel` spends them on all panes together and reads each once more behind them | Nothing is erased, and the row for no box in section 4, "Delivery", says what follows |
 | the preview leaving the box after an erase | 60 seconds before a final text, 5 seconds otherwise | The erase has failed |
 
-On the `dictate` path the pane read, transcription, rewrite and delivery run in turn inside the client's 15-minute wait, so the message that arrives names the program and not the daemon. With a herdr that does not answer at all, the bounds add up to these seconds:
+On the `dictate` path the pane read, transcription, rewrite and delivery run in turn inside the client's 15-minute wait, so the message that arrives names the program and not the daemon. A take in a Claude Code pane first looks for a place to type: that adds at most 6 seconds where the pane cannot be read, and 42 where a probe goes out and herdr refuses or lags at every step (read 6 + marker 15 + its wait 6 + taking it off 15). Each call into the input box adds one read of at most 5 there. With a herdr that does not answer at all, the bounds add up to these seconds:
 
 | Take | Sum | With two toasts of 10 |
 |---|---|---|
@@ -375,7 +404,7 @@ A herdr that answers but refuses or lags as long as it may takes longer, because
 | a take's first update | read 5 + marker 15 + its wait 35 + text 10 = 65 |
 | waiting for a box before an erase | 5 + the last read 5 = 10 |
 | a further update that erases one batch | waiting for the box 1 + the last read 5 + the one call 15 = 21 |
-| erasing a preview of one batch before the final text | waiting for a box 10 + marker 15 + its wait 35 + the one call 15 + waiting for the box 65 + the second marker 15 + its wait 35 + taking it off 15 = 205 |
+| erasing a preview of one batch before the final text | waiting for a box 10 + marker 15 + its wait 35 + the one call 15 + waiting for the box 65 + the second marker 15 + its wait 35 + taking it off 15 = 205; in a Claude Code pane up to 65 more until that marker is gone |
 | the same for `cancel` or a new hold's first update | waiting for a box 10 + marker 15 + its wait 35 + the one call 15 + waiting for the box 10 = 85 |
 
 The end of a hold waits for the preview request or the update in flight, whichever it is, and then runs the take: update 21 + read 5 + transcription 30 + rewrite 30 + erase 205 + text 10 = 301 seconds for a preview of up to 255 graphemes and a text of up to 700 characters, toasts aside. A hold that ends in its first update adds 44, or 69 when the first one replaces a kept preview, and one that finds a `cancel` at work in its pane waits for that first. Every further 256 graphemes add 15. A take with no preview in its pane takes at most read 5 + transcription 60 + rewrite 30 + look 30 + text 10 = 135 seconds on the same terms. `cancel` waits for its erase too, so its client gets the 15-minute wait of `dictate`.
