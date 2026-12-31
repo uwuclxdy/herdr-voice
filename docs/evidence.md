@@ -3314,3 +3314,37 @@ A preview that stands still and a box hidden by `ctrl+o` as the recording ends, 
 | a space | after 8 seconds | `NOTE fmore words`; the text was not typed, `the live preview could not be erased`; a `cancel` then left `NOTE` |
 
 Not verified: a real box slower than 750 ms, an agent other than Claude Code, macOS and Windows.
+
+## What Claude Code shows in place of its input box, and a dictation there
+
+Run on 2026-12-30 and 2026-12-31 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr, with a pipe as the microphone, a recognition server that answers from a script, and a model server on the same machine that asks a question or for a permission on demand.
+
+A character typed into each screen, `·` once and `•` once, the last three screens three to five times more:
+
+| Screen | The character shows | What a sent text does |
+|---|---|---|
+| transcript view (`ctrl+o`) | no | it is gone |
+| model picker (`alt+p`) | no | it is gone |
+| permission prompt | no, though a spinner on it changed | it is gone; the text `1` alone approved the command, `1 more thing please` did nothing (1 of 1 each) |
+| history search (`ctrl+r`) | after 60 to 246 ms, in the field and in a message | it goes into the search field |
+| question dialog | after 44 to 254 ms, the selection jumps to the text field by itself | it goes into that field |
+
+Each of these screens holds a `·` of its own somewhere, so a dictation picks `•` there. `herdr pane read` of a closed pane exits with 1 and the error code `pane_not_found`.
+
+The program before the change sent its words into the transcript view and lost them, and its journal said `delivering` (1 of 1). With the change:
+
+| What happened | Outcome |
+|---|---|
+| `ctrl+o` open from before the recording until 30 seconds after it | one toast during the recording, nothing typed but the two probes, then `NOTE The final words ` |
+| the permission prompt open, the dictated text `1`, then `2` | the command did not run, and the box held `1 ` once the prompt was answered |
+| the question dialog open, live preview on | preview and final text in its text field, no toast |
+| the view closed 0.02 to 0.9 seconds after the probe | `NOTE` whole, 10 of 10. A first version took the probe off with a backspace in any case: `NOTE` became `NOT`, 2 of 2 |
+| `ctrl+o` pressed 0 to 0.5 seconds after the recording ended | the final text once, `NOTE` whole, 10 of 10 |
+| two dictations while the box is hidden | both in sequence, one space between them |
+| ` ok` typed the moment the box was back | `NOTE fix it ok`, a toast that the box changed, the text in the plugin log |
+| herdr's `pane read` failing for 5 minutes | the text waited, and went in once the reads worked |
+| the daemon stopped while a text waited | the stop took 0.5 seconds, the text was in the journal and never typed |
+
+With nothing waiting the daemon made no herdr call in 5 minutes. With one text waiting it made 56 reads a minute and used 0.02 seconds of processor time.
+
+Not verified: other screens of Claude Code, an agent other than Claude Code, macOS and Windows.
