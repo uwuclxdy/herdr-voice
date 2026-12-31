@@ -134,6 +134,7 @@ impl InputBox {
         preview: &str,
         markers: &str,
     ) -> Option<String> {
+        let preview = &composed(preview);
         let core = self.text.trim_end_matches(loose(markers));
         let (shown, wanted) = (bare(core), bare(preview));
         let left = shown.strip_prefix(bare(&around.ahead).as_str())?;
@@ -246,7 +247,8 @@ impl InputBox {
     /// counts, at a line break the preview's own, unless a count has to be `sure`
     /// not to take more than stands there.
     fn standing(&self, preview: &str, start: usize, end: usize, sure: bool) -> String {
-        let preview = preview.trim_end();
+        // The box gives letters back composed, and these places go by its own.
+        let preview = &composed(preview.trim_end());
         let shown = &self.text[start..end];
         let hidden = last_chars(preview, bare(shown).chars().count());
         let lead = &preview[..hidden];

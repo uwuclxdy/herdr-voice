@@ -5355,6 +5355,46 @@ fn cancel_looks_again_when_the_box_left_behind_its_backspaces() {
     );
 }
 
+/// Words whose accents are characters of their own go on being previewed when
+/// one failed read hid the box as the preview began.
+#[test]
+fn a_preview_with_split_accents_begun_unseen_goes_on_once_the_box_shows() {
+    let rig = Rig::with(Screen::new("", 60, 20), Timing::hasty());
+    rig.desk.fail_reads_for(1);
+    let session = rig.hold();
+    session.show("e\u{301}te\u{301} so");
+    rig.desk.settle();
+    session.show("e\u{301}te\u{301} so now");
+    rig.desk.settle();
+    let shown = rig.desk.text();
+    assert_eq!(
+        crate::delivery::input_box::composed(&shown),
+        "\u{e9}t\u{e9} so now"
+    );
+    assert!(matches!(rig.finish(), Reply::Ok(_)));
+    assert_eq!(rig.desk.text(), "the final words ");
+}
+
+/// The rest of a preview whose end the person took out is found whole, with
+/// split accents in the preview or without.
+#[test]
+fn a_shortened_preview_with_split_accents_is_found_whole() {
+    use crate::delivery::input_box::{Around, InputBox};
+    let screen = Screen::new("NOTE fix it now", 60, 20);
+    let shown = InputBox::find(&screen.draw()).expect("a box");
+    let around = Around {
+        ahead: "NOTE".to_string(),
+        behind: String::new(),
+    };
+    for preview in [" fix it now \u{e9}t\u{e9}", " fix it now e\u{301}te\u{301}"] {
+        assert_eq!(
+            shown.shortened(&around, preview, "").as_deref(),
+            Some(" fix it now"),
+            "{preview:?}"
+        );
+    }
+}
+
 /// Whichever read of a delivery is the last to show the box, the final text
 /// stands there once in the end and the person's text is whole. Sixteen takes,
 /// one after the other, need about 8 seconds.
