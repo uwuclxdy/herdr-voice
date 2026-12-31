@@ -10,13 +10,21 @@ use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::bias;
-use crate::capture::{Cancelled, Recorder, Started};
+use crate::bias::pane::{read_screen, BOUND};
+use crate::capture::{Cancelled, Recorder, Started, Take};
 use crate::config;
 use crate::context;
-use crate::delivery::{Erased, HeldPane, PreviewDeliverer};
+use crate::delivery::input_box::InputBox;
+use crate::delivery::{
+    deliver, find_place, read_box, Ahead, DeliveryError, Erased, HeldPane, Place, PreviewDeliverer,
+    Probe, Typing, NOT_ERASED,
+};
 use crate::proto::{Reply, Request};
+use crate::ptt::HoldState;
+use crate::repeat::Repetition;
 use crate::stt::{self, Engine};
 use crate::transport::{self, Address, TransportError};
 
@@ -92,6 +100,10 @@ pub enum Stage {
 
 /// Everything resolved once, at daemon start, and needed everywhere a take can
 /// finish.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the runtime's flags are independent settings and state"
+)]
 pub struct Runtime {
     pub recognition: Recognition,
     /// `[context] source`, checked once — the same shape `recognition` has, for
@@ -130,6 +142,7 @@ pub struct Runtime {
         std::sync::Mutex<std::collections::BTreeMap<String, std::sync::Arc<PreviewSession>>>,
     /// The waits around the input box a preview is in.
     pub(crate) preview_timing: crate::delivery::Timing,
+    parked: std::sync::Arc<Parked>,
     /// `[rewrite] skip_if_plain`, read once with the rest of the
     /// configuration.
     pub skip_if_plain: bool,
@@ -321,6 +334,10 @@ fn cancel(recorder: &Recorder, runtime: &Runtime) -> Reply {
         let mut state = hold_of(runtime);
         if runtime.ptt.toggle {
             if let Some(reply) = cancel_toggle_recording(&mut state, runtime) {
+                drop(state);
+                if matches!(reply, Reply::Ok(_)) {
+                    cancel_parked(runtime, &preview_sessions(runtime));
+                }
                 return reply;
             }
         }
@@ -330,6 +347,7 @@ fn cancel(recorder: &Recorder, runtime: &Runtime) -> Reply {
         }
     };
     let reply = cancelled_reply(runtime, cancelled);
+    cancel_parked(runtime, &sessions);
     erase_previews(runtime, &sessions, None);
     reply
 }
@@ -914,7 +932,8 @@ fn ptt(
                 },
             );
             if let Some(target) = live {
-                start_preview(recorder, runtime, &target);
+                let session = new_preview_session(runtime, &target, agent);
+                start_preview(recorder, runtime, session);
             }
             runtime.clock.wake();
             Reply::Ok(format!("holding for {pane}"))
@@ -1190,27 +1209,27 @@ fn begin_toggle_take(
             let cancelled_while_opening = {
                 let mut state = hold_of(runtime);
                 let claimed = std::mem::take(&mut *state);
-                let (target, ending, cancelled) = match claimed {
+                let (target, ending, cancelled, agent) = match claimed {
                     crate::ptt::HoldState::Opening(hold) => {
                         let target = hold.target.clone();
                         let cancelled = hold.cancelled;
+                        let agent = hold.agent.clone();
                         let ending = cancelled || hold.end_press.is_some();
                         *state = if ending {
                             crate::ptt::HoldState::Ending(hold)
                         } else {
                             crate::ptt::HoldState::Live(hold)
                         };
-                        (Some(target), ending, cancelled)
+                        (Some(target), ending, cancelled, agent)
                     }
                     // The daemon stopped while the device was opening and
                     // took the hold; there is nothing left to promote.
                     other => {
                         *state = other;
-                        (None, false, false)
+                        (None, false, false, None)
                     }
                 };
                 if let Some(target) = target {
-                    carry_kept_preview(runtime, &target);
                     publish(
                         runtime,
                         Activity::Recording {
@@ -1219,8 +1238,9 @@ fn begin_toggle_take(
                             since,
                         },
                     );
+                    let session = new_preview_session(runtime, &target, agent.as_deref());
                     if !ending {
-                        start_preview(recorder, runtime, &target);
+                        start_preview(recorder, runtime, session);
                     }
                 }
                 cancelled
@@ -1269,9 +1289,8 @@ fn begin_toggle_take(
     }
 }
 
-/// Marks a preview tracked in `pane` as an earlier take's: the take that just
-/// opened in the pane may start no preview of its own — it ended while its
-/// device opened, or the recorder had no snapshot for it.
+/// Marks a preview tracked in `pane` as an earlier take's: a toggle recording
+/// cancelled while its device opened starts no preview of its own.
 fn carry_kept_preview(runtime: &Runtime, pane: &str) {
     if let Some(session) = preview_session(runtime, pane) {
         session.live.store(false, Ordering::SeqCst);
@@ -1453,29 +1472,44 @@ fn finish_ending(runtime: &Runtime) {
 }
 
 /// Why a take's final text was not typed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FinalFailure {
     CouldNotErase,
     BoxChanged,
+    Delivery(String),
+    NoBox,
+    PaneClosed,
 }
 
 impl FinalFailure {
-    fn reason(self) -> &'static str {
+    fn reason(&self) -> &str {
         match self {
-            Self::CouldNotErase => crate::delivery::NOT_ERASED,
+            Self::CouldNotErase => NOT_ERASED,
             Self::BoxChanged => "the input box changed during dictation",
+            Self::Delivery(why) => why,
+            Self::NoBox => "the pane stopped showing an input box",
+            Self::PaneClosed => "the pane is closed",
         }
     }
 
-    fn toast_body(self, target: &str) -> String {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::PaneClosed => "Dictation failed",
+            _ => "Delivery failed",
+        }
+    }
+
+    fn toast_body(&self, target: &str) -> String {
         let reason = self.reason();
         match self {
-            Self::CouldNotErase => format!(
-                "{target}: {reason}; press cancel to clear it. The text is in the plugin log"
-            ),
-            Self::BoxChanged => {
-                format!("{target}: {reason}. The text is in the plugin log")
+            Self::CouldNotErase => {
+                format!(
+                    "{target}: {reason}; press cancel to clear it. The text is in the plugin log"
+                )
             }
+            Self::BoxChanged => format!("{target}: {reason}. The text is in the plugin log"),
+            Self::PaneClosed => format!("{target}: {reason}. The text is in the plugin log."),
+            Self::Delivery(_) | Self::NoBox => format!("{target}: the text is in the plugin log"),
         }
     }
 }
@@ -1491,12 +1525,21 @@ pub(crate) struct PreviewSession {
     live: AtomicBool,
     /// The person changed the preview, so this take sends no more of it.
     stopped: AtomicBool,
+    claude: bool,
+    probe: Probe,
+    toasted: AtomicBool,
+    toasts: bool,
+    parked: std::sync::Arc<Parked>,
+    wait: AtomicBool,
 }
 
 impl PreviewSession {
     fn new(
         deliverer: std::sync::Arc<PreviewDeliverer>,
         journal: std::sync::Arc<dyn Journal>,
+        claude: bool,
+        toasts: bool,
+        parked: std::sync::Arc<Parked>,
     ) -> Self {
         Self {
             deliverer,
@@ -1504,6 +1547,12 @@ impl PreviewSession {
             reported: AtomicBool::new(false),
             live: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            claude,
+            probe: Probe::default(),
+            toasted: AtomicBool::new(false),
+            toasts,
+            parked,
+            wait: AtomicBool::new(false),
         }
     }
 
@@ -1515,12 +1564,39 @@ impl PreviewSession {
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
+        let mut in_field = false;
+        if self.claude && self.parked.lock().contains_key(&self.deliverer.pane) {
+            return;
+        }
+        let empty = crate::preview::sanitize::sanitize(text).is_empty();
+        if self.claude && empty && !self.live.load(Ordering::SeqCst) && pane.has_text() {
+            // Nothing to show: a kept preview goes only from a box in sight.
+            if read_box(&self.deliverer.pane, &self.deliverer.binary).is_err() {
+                return;
+            }
+            self.note_place(&mut pane, Place::Box);
+            pane.guard_box();
+        }
+        if self.claude && !empty {
+            let seen = self.live.load(Ordering::SeqCst) && pane.is_seen();
+            let place = find_place(&self.deliverer, seen, &self.probe, true);
+            match self.note_place(&mut pane, place) {
+                Place::Box => pane.guard_box(),
+                Place::Field => in_field = true,
+                Place::Nowhere => return self.no_place(),
+                Place::Gone => return,
+            }
+        }
         if !self.live.load(Ordering::SeqCst) {
             let at = self.deliverer.pane();
             if pane.has_text() {
-                match pane.erase(false, false, false) {
+                match pane.erase(false, false, None) {
                     Erased::Clear => {}
                     Erased::Changed => self.journal.write(&preview_left_in_place_line(at)),
+                    Erased::NoBox(_) if pane.guarded() => {
+                        self.no_place();
+                        return;
+                    }
                     Erased::NoBox(why) => {
                         self.journal.write(&preview_not_erased_line(at, &why));
                         pane.forget();
@@ -1533,29 +1609,43 @@ impl PreviewSession {
             }
             self.live.store(true, Ordering::SeqCst);
         }
+        if in_field {
+            pane.mark_field();
+        }
         match pane.update(text) {
             Ok(in_step) => self.stopped.store(!in_step, Ordering::SeqCst),
-            Err(why) => self.report(&why),
+            Err(DeliveryError::NoBox) => self.no_place(),
+            Err(why) => self.report(&why.to_string()),
         }
     }
 
-    /// Erases the preview and forgets it unless some of it may be left. A
-    /// preview that no look or read has seen yet goes by its count when the
-    /// pane shows no box; a seen live preview waits for one to show.
-    fn erase(&self, pane: &mut HeldPane<'_>, live: bool, checked: bool) -> Erased {
+    fn note_place(&self, pane: &mut HeldPane<'_>, place: Place) -> Place {
+        if place == Place::Box {
+            self.probe.field.store(false, Ordering::SeqCst);
+            pane.forget_field();
+        }
+        place
+    }
+
+    fn no_place(&self) {
+        if self.toasted.swap(true, Ordering::SeqCst) || !self.toasts {
+            return;
+        }
+        let body = no_box_body(&self.deliverer.pane);
+        if let Err(why) = self
+            .deliverer
+            .sender
+            .notify("Dictation still active", &body)
+        {
+            self.journal
+                .write(&toast_failed_line(&why.to_string().replace('\n', " ")));
+        }
+    }
+
+    /// Erases the preview and forgets it unless some of it may be left.
+    fn erase(&self, pane: &mut HeldPane<'_>, live: bool, checked: bool, wait: Wait) -> Erased {
         let stopped = self.stopped.load(Ordering::SeqCst);
-        let ended = if live && pane.is_seen() {
-            pane.erase(live, checked, true)
-        } else {
-            match pane.erase(live, checked, false) {
-                Erased::NoBox(_) if live && stopped => Erased::Changed,
-                Erased::NoBox(_) if live && !pane.is_seen() => match pane.erase_counted() {
-                    Ok(()) => Erased::Clear,
-                    Err(why) => Erased::Failed(why.to_string()),
-                },
-                ended => ended,
-            }
-        };
+        let ended = pane.erase_or_count(live, checked, wait, stopped);
         if matches!(ended, Erased::Clear | Erased::Changed) {
             pane.forget();
         }
@@ -1563,19 +1653,22 @@ impl PreviewSession {
     }
 
     /// Clears the way for a take's final text; the answer is why that text
-    /// must not be typed.
+    /// must not be typed. A seen live preview waits up to the box's bound.
     fn erase_before_delivery(&self, pane: &mut HeldPane<'_>, live: bool) -> Option<FinalFailure> {
+        pane.forget_field_in_box();
         if !pane.has_text() {
             return None;
         }
         let at = self.deliverer.pane();
-        match self.erase(pane, live, true) {
+        let wait = (live && pane.is_seen()).then(|| pane.box_max());
+        match self.erase(pane, live, true, wait) {
             Erased::Clear => None,
             Erased::Changed if live => Some(FinalFailure::BoxChanged),
             Erased::Changed => {
                 self.journal.write(&preview_left_in_place_line(at));
                 None
             }
+            Erased::NoBox(_) if pane.guarded() => Some(FinalFailure::NoBox),
             Erased::NoBox(why) => {
                 self.journal.write(&preview_not_erased_line(at, &why));
                 // A seen live preview found no box: the text must not be typed.
@@ -1585,21 +1678,49 @@ impl PreviewSession {
         }
     }
 
-    /// Erases the preview for `cancel`, unless a newer hold took the pane over.
-    fn erase_for_cancel(&self, runtime: &Runtime, live: bool) {
+    /// Erases the preview for `cancel` unless a newer hold took the pane over;
+    /// true when it waits for the box until `deadline`.
+    fn erase_for_cancel(&self, runtime: &Runtime, live: bool, deadline: Option<Instant>) -> bool {
+        let flagged = self.wait.swap(false, Ordering::SeqCst);
         let mut pane = self.deliverer.hold();
         let at = self.deliverer.pane();
         let newest = preview_session(runtime, at)
             .is_some_and(|session| std::ptr::eq(std::sync::Arc::as_ptr(&session), self));
         if !newest || !pane.has_text() {
-            return;
+            return false;
         }
-        match self.erase(&mut pane, live, false) {
+        let field = pane.in_field();
+        if field {
+            if read_box(&self.deliverer.pane, &self.deliverer.binary).is_ok() {
+                self.note_place(&mut pane, Place::Box);
+                return false;
+            }
+        } else if self.claude {
+            pane.guard_box();
+        }
+        let waits = !field && (flagged || (live && pane.is_seen()));
+        let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        if waits
+            && left.is_some_and(|left| !left.is_zero())
+            && read_box(&self.deliverer.pane, &self.deliverer.binary).is_err()
+        {
+            // The next look waits for the same reason.
+            self.wait.store(flagged, Ordering::SeqCst);
+            return true;
+        }
+        let wait = waits.then(|| left.unwrap_or_default());
+        match self.erase(&mut pane, live, false, wait) {
             Erased::Clear => {}
+            // The box left behind the backspaces: the next look tells.
+            Erased::NoBox(_) if waits && left.is_some_and(|left| !left.is_zero()) => {
+                self.wait.store(flagged, Ordering::SeqCst);
+                return true;
+            }
             Erased::Changed => self.journal.write(&preview_left_in_place_line(at)),
             Erased::NoBox(why) => self.journal.write(&preview_not_erased_line(at, &why)),
             Erased::Failed(why) => self.journal.write(&preview_erase_failed_line(at, &why)),
         }
+        false
     }
 
     fn report(&self, why: &str) {
@@ -1626,12 +1747,12 @@ fn preview_session(runtime: &Runtime, pane: &str) -> Option<std::sync::Arc<Previ
         .cloned()
 }
 
-/// The session of a take that begins in `pane`. The pane's deliverer is the one
-/// every earlier take used: it knows a preview that is still in the box, and its
-/// lock makes this take wait for a `cancel` at work there. The box is read only
-/// on the first update, off the ptt thread: a hold that ends before any update
-/// leaves a kept preview untouched for `cancel` or the next take.
-fn new_preview_session(runtime: &Runtime, pane: &str) -> std::sync::Arc<PreviewSession> {
+/// The session of a take that begins in `pane`, wrapping the pane's deliverer.
+fn new_preview_session(
+    runtime: &Runtime,
+    pane: &str,
+    agent: Option<&str>,
+) -> std::sync::Arc<PreviewSession> {
     let deliverer = preview_session(runtime, pane).map_or_else(
         || {
             std::sync::Arc::new(PreviewDeliverer::new(
@@ -1643,24 +1764,31 @@ fn new_preview_session(runtime: &Runtime, pane: &str) -> std::sync::Arc<PreviewS
         },
         |session| std::sync::Arc::clone(&session.deliverer),
     );
-    std::sync::Arc::new(PreviewSession::new(
+    let session = std::sync::Arc::new(PreviewSession::new(
         deliverer,
         std::sync::Arc::clone(&runtime.preview.journal),
-    ))
+        agent == Some("claude"),
+        runtime.delivery_settings.toasts,
+        std::sync::Arc::clone(&runtime.parked),
+    ));
+    runtime
+        .preview_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pane.to_string(), std::sync::Arc::clone(&session));
+    session
 }
 
 /// Starts the live preview's poller for the hold that just went live, writing
 /// into the hold's pinned pane. Nothing happens when preview is off or the
 /// configured engine cannot provide it.
-fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
+fn start_preview(recorder: &Recorder, runtime: &Runtime, session: std::sync::Arc<PreviewSession>) {
     if !runtime.preview.wanted() {
         return;
     }
     let Some(snapshot) = recorder.snapshot() else {
         return;
     };
-    let session = new_preview_session(runtime, pane);
-    let shown = std::sync::Arc::clone(&session);
     let hold = std::sync::Arc::clone(&runtime.hold);
     let min_hold_ms = runtime.ptt.min_hold_ms;
     let toggle = runtime.ptt.toggle;
@@ -1684,17 +1812,12 @@ fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
             }
         };
         if long_enough {
-            shown.show(&text);
+            session.show(&text);
         }
     });
     let Some(poller) = runtime.preview.begin(snapshot, on_display) else {
         return;
     };
-    runtime
-        .preview_sessions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(pane.to_string(), session);
     let previous = runtime
         .poller
         .lock()
@@ -1716,39 +1839,314 @@ fn preview_sessions(runtime: &Runtime) -> Vec<(String, std::sync::Arc<PreviewSes
 
 /// Erases what takes left in the input boxes of `sessions`: the preview of the
 /// toggle recording the watcher discarded in `live_pane`, and every one kept
-/// from an earlier take. One that could not be erased stays tracked, so a later
-/// `cancel` tries again. The discarded take's poller has been joined before
-/// this runs, and the caller holds no lock of the daemon.
+/// from an earlier take, waiting for their boxes together at most `box_max`.
 fn erase_previews(
     runtime: &Runtime,
     sessions: &[(String, std::sync::Arc<PreviewSession>)],
     live_pane: Option<&str>,
 ) {
+    let timing = runtime.preview_timing;
+    let deadline = Instant::now() + timing.box_max;
+    let mut waiting = Vec::new();
     for (pane, session) in sessions {
         let live = live_pane == Some(pane) && session.live.load(Ordering::SeqCst);
-        session.erase_for_cancel(runtime, live);
+        if session.erase_for_cancel(runtime, live, Some(deadline)) {
+            waiting.push((pane, session, live));
+        }
+    }
+    while !waiting.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(timing.look_poll);
+        waiting
+            .retain(|(_, session, live)| session.erase_for_cancel(runtime, *live, Some(deadline)));
+    }
+    for (_, session, live) in waiting {
+        session.erase_for_cancel(runtime, live, None);
     }
 }
 
-/// The preview a take has to erase before it delivers into `pane`, and whether
-/// it is the take's own: on the `Ending` path the hold's, unless the hold never
-/// updated the one it found there; while the hold is idle, a dictate take's
-/// path, one kept from an earlier take. A live hold's preview is never taken,
-/// and one kept in another pane stays for `cancel`.
-fn preview_to_erase(
+type Queues = std::collections::BTreeMap<String, Vec<Arc<ParkedText>>>;
+
+/// How long an erase may wait for a hidden box to show.
+type Wait = Option<Duration>;
+
+/// Final texts waiting for a Claude Code pane's input box, in dictation order.
+#[derive(Default)]
+struct Parked {
+    queues: std::sync::Mutex<Queues>,
+    wake: std::sync::Condvar,
+}
+
+struct ParkedText {
+    take: Take,
+    text: String,
+    session: Arc<PreviewSession>,
+    live: bool,
+    repetition: Option<Repetition>,
+}
+
+impl Parked {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
+        self.queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn wait_until_parked(&self) {
+        let mut queues = self.lock();
+        while queues.is_empty() {
+            queues = self
+                .wake
+                .wait(queues)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn push(&self, entry: Arc<ParkedText>) {
+        let pane = entry.take.target.clone();
+        self.lock().entry(pane).or_default().push(entry);
+        self.wake.notify_one();
+    }
+
+    /// Whether `entry` is the next of its pane, under the caller's pane lock.
+    fn is_next(&self, entry: &ParkedText) -> bool {
+        self.lock()
+            .get(&entry.take.target)
+            .is_some_and(|q| q.first().is_some_and(|h| std::ptr::eq(h.as_ref(), entry)))
+    }
+
+    /// Takes `entry` out of its queue; the caller holds the pane's lock.
+    fn take(&self, entry: &ParkedText) -> bool {
+        let mut queues = self.lock();
+        let Some(queue) = queues.get_mut(&entry.take.target) else {
+            return false;
+        };
+        if !queue
+            .first()
+            .is_some_and(|head| std::ptr::eq(head.as_ref(), entry))
+        {
+            return false;
+        }
+        queue.remove(0);
+        if queue.is_empty() {
+            queues.remove(&entry.take.target);
+        }
+        true
+    }
+}
+
+fn no_box_body(pane: &str) -> String {
+    format!(
+        "{}: Claude Code shows no input box. Your words go in once it is back; cancel drops them.",
+        pane.replace('\n', " ")
+    )
+}
+
+fn parked_line(pane: &str, path: &str) -> String {
+    format!(
+        "parked: pane={} take={}; the text waits for the input box",
+        pane.replace('\n', " "),
+        path.replace('\n', " ")
+    )
+}
+
+fn parked_dropped_line(pane: &str, path: &str) -> String {
+    format!(
+        "parked text dropped: pane={} take={}; cancel discarded it before the input box showed",
+        pane.replace('\n', " "),
+        path.replace('\n', " ")
+    )
+}
+
+/// Erases the take's preview and types `text` into it for a finished take or
+/// a parked text; `pane` is held by the caller.
+fn type_final(
     runtime: &Runtime,
-    pane: &str,
-) -> Option<(std::sync::Arc<PreviewSession>, bool)> {
-    let ending = match &*hold_of(runtime) {
-        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => false,
-        crate::ptt::HoldState::Ending(hold) if hold.target == pane => true,
-        crate::ptt::HoldState::Ending(_)
-        | crate::ptt::HoldState::Opening(_)
-        | crate::ptt::HoldState::Live(_) => return None,
+    take: &Take,
+    text: &str,
+    session: &PreviewSession,
+    preview: Option<bool>,
+    pane: &mut HeldPane<'_>,
+) -> Result<(), FinalFailure> {
+    let ahead = if let Some(live) = preview {
+        let had_text = pane.has_text();
+        if let Some(failure) = session
+            .erase_before_delivery(pane, live)
+            // A changed box costs a take without text nothing.
+            .filter(|why| *why == FinalFailure::CouldNotErase || !text.trim().is_empty())
+        {
+            return Err(failure);
+        }
+        match pane.front_space {
+            Some(space) => Ahead::Front { space },
+            None if had_text => Ahead::Unread,
+            None => Ahead::Look,
+        }
+    } else {
+        Ahead::Look
     };
-    let session = preview_session(runtime, pane)?;
-    let live = ending && session.live.load(Ordering::SeqCst);
-    Some((session, live))
+    let box_now = || read_box(&take.target, &runtime.herdr_binary).ok();
+    let report = |line: &str| runtime.journal.write(line);
+    let box_only = pane.guarded();
+    let typing = Typing {
+        read_box: &box_now,
+        behind: pane.behind.as_str(),
+        timing: runtime.preview_timing,
+        ahead,
+        report: &report,
+        box_only,
+    };
+    deliver(
+        pane.sender(),
+        runtime.delivery_settings.submit,
+        runtime.delivery_settings.stt_tags,
+        take.agent.as_deref(),
+        &take.target,
+        text,
+        &typing,
+    )
+    .map_err(|why| match why {
+        DeliveryError::NoBox => FinalFailure::NoBox,
+        why => FinalFailure::Delivery(why.to_string()),
+    })
+}
+
+/// Parks a Claude Code take's final text until its pane's input box shows.
+fn park(
+    runtime: &Runtime,
+    take: &Take,
+    text: &str,
+    session: &std::sync::Arc<PreviewSession>,
+    live: bool,
+    repetition: Option<Repetition>,
+) -> Reply {
+    let path = take.path.display().to_string();
+    runtime.journal.write(&parked_line(&take.target, &path));
+    runtime.parked.push(std::sync::Arc::new(ParkedText {
+        take: take.clone(),
+        text: text.to_string(),
+        session: std::sync::Arc::clone(session),
+        live,
+        repetition,
+    }));
+    let pane = take.target.replace('\n', " ");
+    Reply::Ok(format!(
+        "{pane}: waiting for the input box; the words go in once it is back"
+    ))
+}
+
+/// Waits for parked texts and releases them once a second while one is parked.
+fn park_loop(runtime: &Runtime) {
+    loop {
+        runtime.parked.wait_until_parked();
+        park_step(runtime);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
+fn park_step(runtime: &Runtime) {
+    let heads: Vec<Arc<ParkedText>> = runtime
+        .parked
+        .lock()
+        .values()
+        .filter_map(|queue| queue.first().cloned())
+        .collect();
+    for entry in heads {
+        let mut held = entry.session.deliverer.hold();
+        if !runtime.parked.is_next(&entry) {
+            continue;
+        }
+        match read_screen(&entry.take.target, &runtime.herdr_binary, BOUND) {
+            Err(why) if why.pane_gone() => {
+                runtime.parked.take(&entry);
+                drop(held);
+                drop(failed_delivery(
+                    runtime,
+                    &entry.take,
+                    &entry.text,
+                    &FinalFailure::PaneClosed,
+                ));
+                continue;
+            }
+            Ok(raw) if InputBox::find(&raw).is_some() => {}
+            _ => continue,
+        }
+        let outcome = {
+            entry.session.note_place(&mut held, Place::Box);
+            held.guard_box();
+            type_final(
+                runtime,
+                &entry.take,
+                &entry.text,
+                &entry.session,
+                Some(entry.live),
+                &mut held,
+            )
+        };
+        match outcome {
+            Ok(()) => {
+                runtime.parked.take(&entry);
+                drop(held);
+                finish_delivered(runtime, &entry.take, entry.repetition.as_ref());
+            }
+            Err(FinalFailure::NoBox) => {}
+            Err(failure) => {
+                runtime.parked.take(&entry);
+                drop(held);
+                drop(failed_delivery(runtime, &entry.take, &entry.text, &failure));
+            }
+        }
+    }
+}
+
+/// What a delivered take leaves behind, and the probably-not-speech sentence.
+fn finish_delivered(
+    runtime: &Runtime,
+    take: &Take,
+    repetition: Option<&Repetition>,
+) -> Option<String> {
+    // Only a delivered take is deleted; a recording already gone is no failure.
+    if runtime.records.is_none() && repetition.is_none() {
+        if let Err(why) = std::fs::remove_file(&take.path) {
+            if why.kind() != std::io::ErrorKind::NotFound {
+                runtime.journal.write(&recording_kept_line(
+                    &take.path.display().to_string().replace('\n', " "),
+                    &why.to_string().replace('\n', " "),
+                ));
+            }
+        }
+    }
+    // Raised after delivery: a failed delivery already prints the text.
+    let repetition = repetition?;
+    let path = take.path.display().to_string();
+    let sentence = repetition_sentence(repetition.times, &path);
+    let line = probably_not_speech_line(&take.target, repetition, &path);
+    runtime.journal.write(&line);
+    let body = format!("{}: {sentence}", take.target.replace('\n', " "));
+    toast(runtime, "Probably not speech", &body);
+    Some(sentence)
+}
+
+fn cancel_parked(runtime: &Runtime, sessions: &[(String, std::sync::Arc<PreviewSession>)]) {
+    let mut dropped: Vec<std::sync::Arc<ParkedText>> = Vec::new();
+    let panes: Vec<String> = runtime.parked.lock().keys().cloned().collect();
+    for pane in panes {
+        let Some((_, session)) = sessions.iter().find(|(at, _)| *at == pane) else {
+            continue;
+        };
+        let held = session.deliverer.hold();
+        let queue = runtime.parked.lock().remove(&pane);
+        if let Some(queue) = queue {
+            session.wait.store(true, Ordering::SeqCst);
+            dropped.extend(queue);
+        }
+        drop(held);
+    }
+    for entry in &dropped {
+        runtime.journal.write(&parked_dropped_line(
+            &entry.take.target,
+            &entry.take.path.display().to_string(),
+        ));
+    }
 }
 
 /// Whether a preview is in its input box for `cancel` to clear: in `pane` when
@@ -1803,7 +2201,9 @@ fn discard_cancelled_take(recorder: &Recorder, runtime: &Runtime, hold: &crate::
     join_preview(runtime, poller);
     drop(recorder.cancel());
     publish(runtime, Activity::Idle);
-    erase_previews(runtime, &preview_sessions(runtime), Some(&hold.target));
+    let sessions = preview_sessions(runtime);
+    cancel_parked(runtime, &sessions);
+    erase_previews(runtime, &sessions, Some(&hold.target));
 }
 
 /// A hold that was released: stop the recording and run the take through the
@@ -2216,90 +2616,41 @@ fn transcribe_take(
     // hold's path the poller has been joined and this runs on the watcher's
     // thread. The pane stays held until the text is in, so nothing of another
     // take or a `cancel` lands in between.
-    let preview = preview_to_erase(runtime, &take.target);
-    let session = preview
-        .as_ref()
-        .map(|(session, _)| std::sync::Arc::clone(session))
-        .or_else(|| preview_session(runtime, &take.target));
-    let mut pane = session.as_ref().map(|session| session.deliverer.hold());
-    let ahead = if let (Some((session, live)), Some(held)) = (&preview, &mut pane) {
-        let had_text = held.has_text();
-        let failure = session
-            .erase_before_delivery(held, *live)
-            // A changed box costs a take without text nothing.
-            .filter(|why| *why == FinalFailure::CouldNotErase || !text.trim().is_empty());
-        if let Some(failure) = failure {
-            drop(pane);
-            let body = failure.toast_body(&take.target.replace('\n', " "));
-            return final_delivery_failed(runtime, take, &text, failure.reason(), &body);
-        }
-        match held.front_space {
-            Some(space) => crate::delivery::Ahead::Front { space },
-            None if had_text => crate::delivery::Ahead::Unread,
-            None => crate::delivery::Ahead::Look,
-        }
+    let state = hold_of(runtime);
+    let ending = matches!(&*state, HoldState::Ending(hold) if hold.target == take.target);
+    let previewable = ending || matches!(&*state, HoldState::Idle | HoldState::Settled(_));
+    drop(state);
+    let prior = preview_session(runtime, &take.target);
+    let was_live = prior.as_ref().map(|s| s.live.load(Ordering::SeqCst));
+    let live = ending && was_live == Some(true);
+    let preview = (previewable && prior.is_some()).then_some(live);
+    let session = if ending {
+        prior.unwrap_or_else(|| new_preview_session(runtime, &take.target, take.agent.as_deref()))
     } else {
-        crate::delivery::Ahead::Look
+        new_preview_session(runtime, &take.target, take.agent.as_deref())
     };
-
-    let read_box = || crate::delivery::read_box(&take.target, &runtime.herdr_binary).ok();
-    let report = |line: &str| runtime.journal.write(line);
-    let delivered = crate::delivery::deliver(
-        runtime.deliverer.as_ref(),
-        runtime.delivery_settings.submit,
-        runtime.delivery_settings.stt_tags,
-        take.agent.as_deref(),
-        &take.target,
-        &text,
-        &crate::delivery::Typing {
-            read_box: &read_box,
-            behind: pane.as_ref().map_or("", |pane| pane.behind.as_str()),
-            timing: runtime.preview_timing,
-            ahead,
-            report: &report,
-        },
-    );
+    let mut pane = session.deliverer.hold();
+    let place = (take.agent.as_deref() == Some("claude") && !text.trim().is_empty()).then(|| {
+        let seen = live && pane.is_seen();
+        let place = find_place(&session.deliverer, seen, &Probe::default(), !seen);
+        session.note_place(&mut pane, place)
+    });
+    let queued = place.is_some() && runtime.parked.lock().contains_key(&take.target);
+    let outcome = if place == Some(Place::Gone) {
+        drop(pane);
+        return failed_delivery(runtime, take, &text, &FinalFailure::PaneClosed);
+    } else if queued || place == Some(Place::Nowhere) {
+        Err(FinalFailure::NoBox)
+    } else {
+        if place == Some(Place::Box) {
+            pane.guard_box();
+        }
+        type_final(runtime, take, &text, &session, preview, &mut pane)
+    };
     drop(pane);
-    match delivered {
+    match outcome {
         Ok(()) => {
-            // A take that was read is a take nobody needs to find — the other
-            // half of the rule `capture::discard` states. Only here: every other
-            // ending names this path to somebody, in a reply or in the journal,
-            // and deleting there would turn a promise into a pointer at nothing.
-            // A take flagged as one phrase repeated is kept for the same reason
-            // the warning below names it: it is the only evidence of what the
-            // microphone heard.
-            if runtime.records.is_none() && repetition.is_none() {
-                // A recording that is already gone is the outcome this wanted,
-                // not a failure: somebody cleared the directory, or a second
-                // pipeline's bound reached it first. Saying "recording kept"
-                // about a file that is not there would be worse than silence.
-                if let Err(why) = std::fs::remove_file(&take.path) {
-                    if why.kind() != std::io::ErrorKind::NotFound {
-                        runtime.journal.write(&recording_kept_line(
-                            &take.path.display().to_string().replace('\n', " "),
-                            &why.to_string().replace('\n', " "),
-                        ));
-                    }
-                }
-            }
-            // Raised after delivery and only then: a failed delivery already
-            // keeps and names the take and prints the text, in which the
-            // repetition is plain. A hold has no reply, so the journal and the
-            // toast are what reach the person.
-            let warning = repetition.as_ref().map(|repetition| {
-                let path = take.path.display().to_string();
-                let sentence = repetition_sentence(repetition.times, &path);
-                runtime
-                    .journal
-                    .write(&probably_not_speech_line(&take.target, repetition, &path));
-                toast(
-                    runtime,
-                    "Probably not speech",
-                    &format!("{}: {sentence}", take.target.replace('\n', " ")),
-                );
-                sentence
-            });
+            let warning = finish_delivered(runtime, take, repetition.as_ref());
             let delivered = format!("delivered to {} [{:.1} dB]", take.target, take.level_dbfs);
             (
                 Reply::Ok(match warning {
@@ -2309,36 +2660,41 @@ fn transcribe_take(
                 Reported::No,
             )
         }
-        Err(why) => {
-            let body = format!(
-                "{}: the text is in the plugin log",
-                take.target.replace('\n', " ")
-            );
-            final_delivery_failed(runtime, take, &text, &why.to_string(), &body)
+        Err(FinalFailure::NoBox) => {
+            if place != Some(Place::Box) || !queued {
+                session.no_place();
+            }
+            (
+                park(runtime, take, &text, &session, live, repetition),
+                Reported::No,
+            )
         }
+        Err(failure) => failed_delivery(runtime, take, &text, &failure),
     }
 }
 
 /// A take whose text was not typed: the journal line with the reason, the
 /// toast, the take kept, and a reply that carries the text.
-fn final_delivery_failed(
+fn failed_delivery(
     runtime: &Runtime,
-    take: &crate::capture::Take,
+    take: &Take,
     text: &str,
-    why: &str,
-    toast_body: &str,
+    failure: &FinalFailure,
 ) -> (Reply, Reported) {
     // Whether a pane id or a path can carry a newline was never established
     // either way, and both sit ahead of the transcript in the reply below —
     // collapsing them costs nothing and defends the reply regardless.
     let target = take.target.replace('\n', " ");
     let path = take.path.display().to_string().replace('\n', " ");
-    let why = why.replace('\n', " ");
-    runtime.journal.write(&delivery_failed_line(&target, &why));
-    toast(runtime, "Delivery failed", toast_body);
+    runtime.journal.write(&delivery_failed_line(
+        &target,
+        &failure.reason().replace('\n', " "),
+    ));
+    toast(runtime, failure.title(), &failure.toast_body(&target));
     (
         Reply::Error(format!(
-            "could not deliver to {target} ({why}) — the take is kept at {path}; text: {}",
+            "could not deliver to {target} ({}) — the take is kept at {path}; text: {}",
+            failure.reason().replace('\n', " "),
             text.replace('\n', " "),
         )),
         // The journal line and the toast above are this take's own report; a
@@ -2834,6 +3190,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         poller: std::sync::Mutex::new(None),
         preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         preview_timing: crate::delivery::Timing::default(),
+        parked: std::sync::Arc::default(),
         skip_if_plain: loaded.config.rewrite.skip_if_plain,
         sentence_case: loaded.config.rewrite.sentence_case,
         spoken_quotes: loaded.config.rewrite.spoken_quotes,
@@ -2896,6 +3253,11 @@ fn serve(
         let stop = Arc::clone(&stop);
         thread::spawn(move || watch(recorder, runtime, stop))
     };
+    // Detached: the stop does not wait for a parked text already in the journal.
+    {
+        let runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || park_loop(&runtime));
+    }
     // The drawing thread waits on a clock of its own. `Clock`'s contract
     // consumes a wake with the return it causes, so two waiters on one clock
     // steal each other's wakes — and the hold's start and this shutdown both
@@ -3039,6 +3401,7 @@ pub mod tests_support {
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             preview_timing: crate::delivery::Timing::fast(),
+            parked: std::sync::Arc::default(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -3113,6 +3476,7 @@ mod tests {
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             preview_timing: crate::delivery::Timing::fast(),
+            parked: std::sync::Arc::default(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -3405,7 +3769,7 @@ mod tests {
     fn dictate_request() -> Request {
         request(
             "dictate",
-            br#"{"focused_pane_id":"w1:p2","focused_pane_agent":"claude"}"#,
+            br#"{"focused_pane_id":"w1:p2","focused_pane_agent":"other"}"#,
         )
     }
 
@@ -3440,6 +3804,7 @@ mod tests {
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             preview_timing: crate::delivery::Timing::fast(),
+            parked: std::sync::Arc::default(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -4546,7 +4911,7 @@ mod tests {
     fn submit_on_with_an_agent_submits() {
         let recorder = tone_recorder("submit");
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
-        let runtime = runtime_with(fake.clone(), true); // dictate_request() names "claude"
+        let runtime = runtime_with(fake.clone(), true); // dictate_request() names an agent
         let request = dictate_request();
         answer(&request, &recorder, &runtime);
         answer(&request, &recorder, &runtime);
@@ -4636,6 +5001,7 @@ mod tests {
             poller: std::sync::Mutex::new(None),
             preview_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             preview_timing: crate::delivery::Timing::fast(),
+            parked: std::sync::Arc::default(),
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
@@ -5295,7 +5661,7 @@ mod tests {
         ))));
         runtime.rewrite = crate::rewrite::Resolution::Off;
         runtime.sentence_case = false;
-        let session = new_preview_session(&runtime, "wJ:pE");
+        let session = new_preview_session(&runtime, "wJ:pE", None);
         session.show("half a sentence");
         runtime
             .preview_sessions
@@ -9735,7 +10101,7 @@ mod tests {
                 }
             })
         };
-        let context = br#"{"focused_pane_id":"w1:p2","focused_pane_agent":"claude"}"#.to_vec();
+        let context = br#"{"focused_pane_id":"w1:p2","focused_pane_agent":"other"}"#.to_vec();
         let first =
             crate::client::send_to(&address, "dictate", Some("dictate".into()), context.clone());
         let second = crate::client::send_to(&address, "dictate", Some("dictate".into()), context);
@@ -10886,7 +11252,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    const PANE_1_AGENT: &[u8] = br#"{"focused_pane_id":"w1:p1","focused_pane_agent":"claude"}"#;
+    const PANE_1_AGENT: &[u8] = br#"{"focused_pane_id":"w1:p1","focused_pane_agent":"other"}"#;
 
     #[cfg(unix)]
     fn fake_recognition(result: Result<&str, &str>) -> Box<dyn crate::stt::Engine + Send + Sync> {
@@ -12551,7 +12917,7 @@ mod tests {
 
         let other = request(
             "dictate",
-            br#"{"focused_pane_id":"w1:p9","focused_pane_agent":"claude"}"#,
+            br#"{"focused_pane_id":"w1:p9","focused_pane_agent":"other"}"#,
         );
         assert_eq!(
             answer(&other, &rig.recorder, &rig.runtime).0,
@@ -12581,7 +12947,7 @@ mod tests {
         let [marker, kept_gone] = looked_and_erased("w1:p1", 12);
         let same = request(
             "dictate",
-            br#"{"focused_pane_id":"w1:p1","focused_pane_agent":"claude"}"#,
+            br#"{"focused_pane_id":"w1:p1","focused_pane_agent":"other"}"#,
         );
         assert_eq!(
             answer(&same, &rig.recorder, &rig.runtime).0,
@@ -12798,13 +13164,8 @@ mod tests {
     fn erasing_in_a_pane_never_takes_a_live_holds_preview_session() {
         for opening in [false, true] {
             let runtime = fake_runtime("unused");
-            let session = new_preview_session(&runtime, "w1:p1");
+            let session = new_preview_session(&runtime, "w1:p1", None);
             session.show("spawn worker");
-            runtime
-                .preview_sessions
-                .lock()
-                .unwrap()
-                .insert("w1:p1".to_string(), session);
             let hold = crate::ptt::Hold {
                 target: "w1:p1".to_string(),
                 cwd: None,
@@ -12821,8 +13182,12 @@ mod tests {
             } else {
                 crate::ptt::HoldState::Live(hold)
             };
+            let mut take = take_for_recording("live-preview");
+            take.target = "w1:p1".to_string();
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
             assert!(
-                preview_to_erase(&runtime, "w1:p1").is_none(),
+                preview_has_text(&runtime, Some("w1:p1")),
                 "a live hold's preview is never erased by another take"
             );
         }
@@ -13888,7 +14253,7 @@ mod tests {
             runtime.delivery_settings.submit = submit;
             runtime.delivery_settings.stt_tags = true;
             let mut take = take_for_recording(&format!("stt-tags-{tag}"));
-            take.agent = Some("claude".to_string());
+            take.agent = Some("other".to_string());
             let (reply, _) = transcribe(&runtime, &take, "");
             assert!(matches!(reply, Reply::Ok(_)), "{tag}: {reply:?}");
             assert_eq!(fake.calls(), vec![expected], "{tag}");
@@ -13915,7 +14280,7 @@ mod tests {
             ));
             runtime.delivery_settings.stt_tags = true;
             let mut take = take_for_recording(&format!("stt-tags-rewrite-{n}"));
-            take.agent = Some("claude".to_string());
+            take.agent = Some("other".to_string());
             let (reply, _) = transcribe(&runtime, &take, "");
             assert!(matches!(reply, Reply::Ok(_)), "{engine_text:?}: {reply:?}");
             assert_eq!(
@@ -13945,7 +14310,7 @@ mod tests {
         runtime.records = Some(crate::record::Records::new(dir.clone()));
         runtime.delivery_settings.stt_tags = true;
         let mut take = take_for_recording("stt-tags-record-journal");
-        take.agent = Some("claude".to_string());
+        take.agent = Some("other".to_string());
         let (reply, _) = transcribe(&runtime, &take, "");
         assert_eq!(
             fake.calls(),

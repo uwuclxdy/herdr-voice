@@ -1,6 +1,7 @@
 //! Putting a take's text into a pane, or telling somebody it could not go
 //! there. Mirrors the shape src/stt.rs uses for the transcriber.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ pub enum DeliveryError {
     /// docs/evidence.md, "Delivering into a pane that is gone" — or the raw
     /// output when it did not parse as that shape.
     Rejected(String),
+    /// The input box a Claude Code take was typing into stopped showing.
+    NoBox,
     /// `herdr` itself was not found.
     NotFound { binary: String, path: String },
     /// `herdr` was found and this process is not allowed to run it.
@@ -33,6 +36,7 @@ impl std::fmt::Display for DeliveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DeliveryError::Rejected(why) => write!(f, "{why}"),
+            Self::NoBox => write!(f, "the pane stopped showing an input box"),
             DeliveryError::NotFound { binary, path } => {
                 write!(f, "{}", not_found_message(binary, path))
             }
@@ -132,7 +136,12 @@ pub(crate) fn deliver(
                     looked = Some(look);
                 }
                 Ok(None) => {}
-                Err(why) => (typing.report)(&typing_without_look_line(pane, &why)),
+                Err(why) => {
+                    if typing.box_only && (typing.read_box)().is_none() {
+                        return Err(DeliveryError::NoBox);
+                    }
+                    (typing.report)(&typing_without_look_line(pane, &why.to_string()));
+                }
             },
         }
         if space {
@@ -165,22 +174,24 @@ fn type_in_pieces(
     if (typing.read_box)().is_none() {
         return deliverer.insert(pane, &format!("{prefix}{body}"));
     }
-    let mut rest = body;
-    let mut first = true;
-    while !rest.is_empty() {
-        let piece = first_chars(split_graphemes(rest, CALL_GRAPHEMES).0);
-        let left = &rest[piece.len()..];
-        let keys = if first {
-            format!("{prefix}{piece}")
-        } else {
-            piece.to_string()
-        };
-        first = false;
-        send_patiently(deliverer, pane, &keys, &typing.timing)?;
-        rest = left;
-        if !rest.is_empty() && !typed_shows(&body[..body.len() - rest.len()], typing, behind) {
-            return send_patiently(deliverer, pane, rest, &typing.timing);
+    // A piece is already in the box: a box gone now fails the delivery.
+    let lost = |why: DeliveryError| match why {
+        DeliveryError::NoBox => {
+            DeliveryError::Rejected("the pane stopped showing an input box".to_string())
         }
+        why => why,
+    };
+    let mut rest = body;
+    let first = first_chars(split_graphemes(rest, CALL_GRAPHEMES).0);
+    send_patiently(deliverer, pane, &format!("{prefix}{first}"), &typing.timing)?;
+    rest = &rest[first.len()..];
+    while !rest.is_empty() {
+        if !typed_shows(&body[..body.len() - rest.len()], typing, behind) {
+            return send_patiently(deliverer, pane, rest, &typing.timing).map_err(lost);
+        }
+        let piece = first_chars(split_graphemes(rest, CALL_GRAPHEMES).0);
+        send_patiently(deliverer, pane, piece, &typing.timing).map_err(lost)?;
+        rest = &rest[piece.len()..];
     }
     Ok(())
 }
@@ -199,11 +210,11 @@ enum Unseen {
 }
 
 /// Reads the box every `poll` until `judge` has an answer, at most for `limit`.
-fn watch<T>(
-    read: impl Fn() -> Option<InputBox>,
+fn watch<R, T>(
+    read: impl Fn() -> Option<R>,
     poll: Duration,
     limit: Duration,
-    mut judge: impl FnMut(InputBox) -> Option<T>,
+    mut judge: impl FnMut(R) -> Option<T>,
 ) -> Result<T, Unseen> {
     let began = Instant::now();
     while let Some(shown) = read() {
@@ -285,6 +296,106 @@ pub(crate) struct Typing<'a> {
     pub(crate) ahead: Ahead,
     /// Where a line about a failed look goes.
     pub(crate) report: &'a dyn Fn(&str),
+    /// The text goes only into the input box.
+    pub(crate) box_only: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Probe {
+    ran: AtomicBool,
+    pub(crate) field: AtomicBool,
+}
+
+/// What a Claude Code take's screen offers as somewhere to type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Box,
+    Field,
+    Nowhere,
+    Gone,
+}
+
+/// Reads `at`'s pane for a place to type. `seen_own` is a take whose own
+/// preview reached the input box. A failed read is tried again for
+/// `probe_max` and is never probed.
+pub(crate) fn find_place(
+    at: &PreviewDeliverer,
+    seen_own: bool,
+    probe: &Probe,
+    allow_probe: bool,
+) -> Place {
+    let began = Instant::now();
+    let raw = loop {
+        match read_screen(&at.pane, &at.binary, READ_BOUND) {
+            Ok(raw) if InputBox::find(&raw).is_some() => return Place::Box,
+            Ok(raw) => break raw,
+            Err(why) if why.pane_gone() => return Place::Gone,
+            Err(_) if began.elapsed() < at.timing.probe_max => {
+                std::thread::sleep(at.timing.show_poll);
+            }
+            Err(_) => return Place::Nowhere,
+        }
+    };
+    if seen_own {
+        return Place::Nowhere;
+    }
+    if probe.field.load(Ordering::SeqCst) {
+        return Place::Field;
+    }
+    if !allow_probe || probe.ran.swap(true, Ordering::SeqCst) {
+        return Place::Nowhere;
+    }
+    let Some(marker) = marker_for(|c| raw.contains(*c)) else {
+        return Place::Nowhere;
+    };
+    let mut buf = [0; 4];
+    let sender = at.sender.as_ref();
+    let typed = send_patiently(sender, &at.pane, marker.encode_utf8(&mut buf), &at.timing);
+    if matches!(&typed, Err(why) if !matches!(why, DeliveryError::TimedOut { .. })) {
+        return Place::Nowhere;
+    }
+    let Some(shown) = watch(
+        || read_screen(&at.pane, &at.binary, READ_BOUND).ok(),
+        at.timing.show_poll,
+        at.timing.probe_max,
+        |text| text.contains(marker).then_some(text),
+    )
+    .ok() else {
+        return Place::Nowhere;
+    };
+    drop(send_patiently(sender, &at.pane, BACKSPACE, &at.timing));
+    if InputBox::find(&shown).is_some_and(|shown| shown.text.contains(marker)) {
+        return Place::Box;
+    }
+    probe.field.store(true, Ordering::SeqCst);
+    Place::Field
+}
+
+/// A deliverer for a Claude Code take whose place is the input box: it
+/// refuses with `NoBox` when no box shows before an insert or submit.
+pub(crate) struct BoxOnly<'a> {
+    pub(crate) inner: &'a dyn Deliverer,
+    pub(crate) binary: &'a str,
+}
+
+impl Deliverer for BoxOnly<'_> {
+    fn insert(&self, pane: &str, text: &str) -> Result<(), DeliveryError> {
+        if read_box(pane, self.binary).is_err() {
+            return Err(DeliveryError::NoBox);
+        }
+        self.inner.insert(pane, text)
+    }
+
+    fn submit(&self, pane: &str, text: &str) -> Result<(), DeliveryError> {
+        if read_box(pane, self.binary).is_err() {
+            return Err(DeliveryError::NoBox);
+        }
+        self.inner.submit(pane, text)
+    }
+
+    fn notify(&self, title: &str, body: &str) -> Result<(), DeliveryError> {
+        self.inner.notify(title, body)
+    }
 }
 
 /// What the last look at the input box showed about the text ahead of the
@@ -332,6 +443,8 @@ pub(crate) struct Timing {
     pub(crate) check_max: Duration,
     /// How long an erase waits for a box to show.
     pub(crate) box_max: Duration,
+    /// How long a probe's marker may show, and a failed read is retried: 1 s.
+    pub(crate) probe_max: Duration,
 }
 
 impl Default for Timing {
@@ -346,6 +459,7 @@ impl Default for Timing {
             marker_max: Duration::from_secs(30),
             check_max: Duration::from_secs(60),
             box_max: Duration::from_secs(5),
+            probe_max: Duration::from_secs(1),
         }
     }
 }
@@ -364,6 +478,7 @@ impl Timing {
             marker_max: Duration::from_millis(100),
             check_max: Duration::from_millis(100),
             box_max: Duration::from_millis(100),
+            probe_max: Duration::from_millis(2),
         }
     }
 }
@@ -382,11 +497,11 @@ pub(crate) fn read_box(pane: &str, binary: &str) -> Result<InputBox, String> {
 /// The live preview's hand on one pane, for as long as the daemon runs: it
 /// knows what the preview put into the box and takes exactly that out again.
 pub(crate) struct PreviewDeliverer {
-    pane: String,
-    sender: Arc<dyn Deliverer>,
+    pub(crate) pane: String,
+    pub(crate) sender: Arc<dyn Deliverer>,
     /// The herdr that reads the pane.
-    binary: String,
-    timing: Timing,
+    pub(crate) binary: String,
+    pub(crate) timing: Timing,
     typed: Mutex<Typed>,
 }
 
@@ -409,6 +524,8 @@ struct Typed {
     markers: String,
     /// `None` until a marker has shown what stands around the cursor.
     around: Option<Around>,
+    /// It stands in a text field outside the input box.
+    field: bool,
 }
 
 /// A change that took `removed` graphemes off `before` and typed `suffix`.
@@ -492,6 +609,7 @@ impl PreviewDeliverer {
     pub(crate) fn hold(&self) -> HeldPane<'_> {
         HeldPane {
             at: self,
+            sender: Hand::Raw(self.sender.as_ref()),
             typed: self
                 .typed
                 .lock()
@@ -515,9 +633,49 @@ pub(crate) enum Erased {
     Failed(String),
 }
 
+/// The sender a pane's hand writes through: the raw one, or one that refuses
+/// with `NoBox` while no input box shows.
+pub(crate) enum Hand<'a> {
+    Raw(&'a dyn Deliverer),
+    Box(BoxOnly<'a>),
+}
+
+impl Hand<'_> {
+    fn inner(&self) -> &dyn Deliverer {
+        match self {
+            Self::Raw(inner) => *inner,
+            Self::Box(guard) => guard.inner,
+        }
+    }
+
+    fn guard(&self, pane: &str) -> Result<(), DeliveryError> {
+        match self {
+            Self::Box(guard) if read_box(pane, guard.binary).is_err() => Err(DeliveryError::NoBox),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Deliverer for Hand<'_> {
+    fn insert(&self, pane: &str, text: &str) -> Result<(), DeliveryError> {
+        self.guard(pane)?;
+        self.inner().insert(pane, text)
+    }
+
+    fn submit(&self, pane: &str, text: &str) -> Result<(), DeliveryError> {
+        self.guard(pane)?;
+        self.inner().submit(pane, text)
+    }
+
+    fn notify(&self, title: &str, body: &str) -> Result<(), DeliveryError> {
+        self.inner().notify(title, body)
+    }
+}
+
 /// A pane's preview while one operation has the pane to itself.
 pub(crate) struct HeldPane<'a> {
     at: &'a PreviewDeliverer,
+    sender: Hand<'a>,
     typed: MutexGuard<'a, Typed>,
     /// What the last erase found behind the cursor.
     pub(crate) behind: String,
@@ -539,6 +697,82 @@ impl HeldPane<'_> {
         self.typed.around.is_some()
     }
 
+    /// Whether the preview stands in a text field outside the input box.
+    pub(crate) fn in_field(&self) -> bool {
+        self.typed.field
+    }
+
+    /// Marks the tracked preview as standing in a text field.
+    pub(crate) fn mark_field(&mut self) {
+        self.typed.field = true;
+    }
+
+    /// Forgets the tracked preview when it stands in a text field.
+    pub(crate) fn forget_field(&mut self) {
+        if self.typed.field {
+            self.forget();
+        }
+    }
+
+    /// Forgets a field preview once the input box shows again.
+    pub(crate) fn forget_field_in_box(&mut self) {
+        if self.typed.field && read_box(&self.at.pane, &self.at.binary).is_ok() {
+            self.forget();
+        }
+    }
+
+    /// How long an erase may wait for a hidden box to show.
+    pub(crate) fn box_max(&self) -> Duration {
+        self.at.timing.box_max
+    }
+
+    /// Whether an unseen preview may be erased by the count of what was typed:
+    /// never in a hand that refuses calls while no box shows.
+    fn may_count(&self) -> bool {
+        !self.is_seen() && !self.guarded()
+    }
+
+    /// Erases the preview; with no `wait`, an unseen preview of a running take
+    /// that has not stopped goes by the count of what was typed.
+    pub(crate) fn erase_or_count(
+        &mut self,
+        live: bool,
+        checked: bool,
+        wait: Option<Duration>,
+        stopped: bool,
+    ) -> Erased {
+        if wait.is_some() {
+            return self.erase(live, checked, wait);
+        }
+        match self.erase(live, checked, None) {
+            Erased::NoBox(_) if live && stopped => Erased::Changed,
+            Erased::NoBox(_) if live && self.may_count() => match self.erase_counted() {
+                Ok(()) => Erased::Clear,
+                Err(DeliveryError::NoBox) => Erased::NoBox(DeliveryError::NoBox.to_string()),
+                Err(why) => Erased::Failed(why.to_string()),
+            },
+            ended => ended,
+        }
+    }
+
+    /// Guards every call of this hand on the input box showing.
+    pub(crate) fn guard_box(&mut self) {
+        self.sender = Hand::Box(BoxOnly {
+            inner: self.at.sender.as_ref(),
+            binary: &self.at.binary,
+        });
+    }
+
+    /// Whether this hand refuses a call while no input box shows.
+    pub(crate) fn guarded(&self) -> bool {
+        matches!(self.sender, Hand::Box(_))
+    }
+
+    /// The sender every call of this hand goes through.
+    pub(crate) fn sender(&self) -> &dyn Deliverer {
+        &self.sender
+    }
+
     /// Leaves whatever stands in the box to the person.
     pub(crate) fn forget(&mut self) {
         *self.typed = Typed::default();
@@ -547,7 +781,7 @@ impl HeldPane<'_> {
     /// Makes the box show `text`: only the graphemes that differ are erased and
     /// only the new ones typed. `Ok(false)`: the box is not what the preview
     /// left there, and nothing was sent.
-    pub(crate) fn update(&mut self, text: &str) -> Result<bool, String> {
+    pub(crate) fn update(&mut self, text: &str) -> Result<bool, DeliveryError> {
         let mut text = crate::preview::sanitize::sanitize(text);
         if text.is_empty() {
             return Ok(true);
@@ -605,7 +839,7 @@ impl HeldPane<'_> {
 
     /// Sends `old[common..]` as backspaces and at most 700 new characters of
     /// `text[common..]` after them, 256 backspaces per call.
-    fn rewrite(&mut self, old: &str, common: usize, text: &str) -> Result<bool, String> {
+    fn rewrite(&mut self, old: &str, common: usize, text: &str) -> Result<bool, DeliveryError> {
         let suffix = first_chars(&text[common..]);
         let removed = old[common..].graphemes(true).count();
         let typed = format!("{}{suffix}", &old[..common]);
@@ -619,14 +853,14 @@ impl HeldPane<'_> {
             let batch = left.min(CALL_GRAPHEMES);
             let tail = if left == batch { suffix } else { "" };
             let keys = format!("{}{tail}", BACKSPACE.repeat(batch));
-            let sent = send_patiently(&*self.at.sender, &self.at.pane, &keys, &self.at.timing);
+            let sent = send_patiently(self.sender(), &self.at.pane, &keys, &self.at.timing);
             if let Err(why) = sent {
                 if matches!(why, DeliveryError::TimedOut { .. }) {
                     self.typed.last = Some(last(&self.typed.text, batch, tail));
                     self.typed.pending =
                         Some(without_last(&self.typed.text, batch).to_string() + tail);
                 }
-                return Err(why.to_string());
+                return Err(why);
             }
             left -= batch;
             self.typed.text = without_last(&self.typed.text, batch).to_string();
@@ -639,7 +873,7 @@ impl HeldPane<'_> {
     /// Types the first characters of a preview. A marker shows what stands
     /// around the cursor, and goes with the call that types them. One space
     /// goes ahead of the text when the front needs one.
-    fn begin(&mut self, shown: &InputBox, text: String) -> Result<bool, String> {
+    fn begin(&mut self, shown: &InputBox, text: String) -> Result<bool, DeliveryError> {
         let Some(look) = self.look(shown)? else {
             // The person is typing right now: the next update looks again.
             self.forget();
@@ -650,6 +884,7 @@ impl HeldPane<'_> {
         let space = !text.is_empty() && input_box::needs_space(front, look.front.width);
         let text = if space { format!(" {text}") } else { text };
         let text = first_chars(&text).to_string();
+        self.typed.field = false;
         self.typed.around = Some(Around::of(&look.front.text, &markers, &look.after));
         let taken_off = BACKSPACE.repeat(markers.chars().count() + 1);
         self.type_text(&(taken_off + &text), text)?;
@@ -657,11 +892,11 @@ impl HeldPane<'_> {
     }
 
     /// Sends `keys`, behind which the box shows `text` as the preview.
-    fn type_text(&mut self, keys: &str, text: String) -> Result<(), String> {
+    fn type_text(&mut self, keys: &str, text: String) -> Result<(), DeliveryError> {
         if keys.is_empty() {
             return Ok(());
         }
-        let sent = self.at.sender.insert(&self.at.pane, keys);
+        let sent = self.sender().insert(&self.at.pane, keys);
         if let Err(DeliveryError::TimedOut { .. }) = &sent {
             self.typed.unsure = keys
                 .graphemes(true)
@@ -671,7 +906,7 @@ impl HeldPane<'_> {
         if matches!(sent, Ok(()) | Err(DeliveryError::TimedOut { .. })) {
             self.typed.text = text;
         }
-        sent.map_err(|why| why.to_string())
+        sent
     }
 
     /// Waits until the box shows what the preview left there, and tracks it with
@@ -729,11 +964,11 @@ impl HeldPane<'_> {
     /// Erases the preview when it stands whole in front of the cursor, or, of a
     /// running take (`live`), a beginning of it, and nothing otherwise. Ahead of
     /// a final text (`checked`) the box has to lose it first. With `wait`, a box
-    /// out of sight is waited for up to `box_max`, the read that shows it first.
-    pub(crate) fn erase(&mut self, live: bool, checked: bool, wait: bool) -> Erased {
+    /// out of sight is waited for up to that long, the read that shows it first.
+    pub(crate) fn erase(&mut self, live: bool, checked: bool, wait: Option<Duration>) -> Erased {
         let began = Instant::now();
         let mut read = read_box(&self.at.pane, &self.at.binary);
-        while wait && read.is_err() && began.elapsed() < self.at.timing.box_max {
+        while wait.is_some_and(|wait| read.is_err() && began.elapsed() < wait) {
             std::thread::sleep(self.at.timing.look_poll);
             read = read_box(&self.at.pane, &self.at.binary);
         }
@@ -747,7 +982,8 @@ impl HeldPane<'_> {
                 self.forget();
                 return Erased::Changed;
             }
-            Err(why) => return Erased::Failed(why),
+            Err(DeliveryError::NoBox) => return Erased::NoBox(DeliveryError::NoBox.to_string()),
+            Err(why) => return Erased::Failed(why.to_string()),
         };
         let around = self.typed.around.take().unwrap_or_default();
         let found = self.find(&look, &around, live);
@@ -785,6 +1021,9 @@ impl HeldPane<'_> {
         let all = (self.typed.text.clone(), self.typed.markers.clone());
         let count = all.0.graphemes(true).count();
         if let Err(why) = self.backspace(count) {
+            if why == DeliveryError::NoBox {
+                return Erased::NoBox(why.to_string());
+            }
             self.typed.last = Some(Rewrite {
                 removed: count - self.typed.text.graphemes(true).count(),
                 before: all.0,
@@ -802,14 +1041,18 @@ impl HeldPane<'_> {
                 self.typed.text = text + &self.typed.text;
                 self.typed.markers = markers + &self.typed.markers;
             }
-            return Erased::Failed(why);
+            return if why == DeliveryError::NoBox {
+                Erased::NoBox(why.to_string())
+            } else {
+                Erased::Failed(why.to_string())
+            };
         }
         ended
     }
 
     /// Whether `marker` leaves the box: one that ignores its backspaces keeps it.
     /// The error comes with whether everything still stands there.
-    fn loses(&self, marker: char, checked: bool) -> Result<(), (String, bool)> {
+    fn loses(&self, marker: char, checked: bool) -> Result<(), (DeliveryError, bool)> {
         let wait = self.at.timing;
         let limit = if checked {
             wait.check_max
@@ -818,7 +1061,8 @@ impl HeldPane<'_> {
         };
         let gone = |shown: InputBox| (!shown.text.contains(marker)).then_some(());
         match watch(|| self.at.read(), wait.show_poll, limit, gone) {
-            Err(Unseen::TooLate) => Err((NOT_ERASED.to_string(), true)),
+            Err(Unseen::TooLate) => Err((DeliveryError::Rejected(NOT_ERASED.to_string()), true)),
+            Err(Unseen::NoBox) if self.guarded() => Err((DeliveryError::NoBox, true)),
             Ok(()) | Err(Unseen::NoBox) => Ok(()),
         }
     }
@@ -848,7 +1092,7 @@ impl HeldPane<'_> {
     /// only once the box looks empty of the preview, because everything the
     /// person types behind it keeps it from being taken off again. The error
     /// comes with whether everything still stands there.
-    fn check(&mut self, erased: &str, marker: char) -> Result<(), (String, bool)> {
+    fn check(&mut self, erased: &str, marker: char) -> Result<(), (DeliveryError, bool)> {
         let wait = self.at.timing;
         let around = self.typed.around.clone().unwrap_or_default();
         let markers = marker.to_string();
@@ -869,8 +1113,13 @@ impl HeldPane<'_> {
         );
         let late = matches!(seen, Err(Unseen::TooLate));
         let (Some(shown), Ok(()) | Err(Unseen::TooLate)) = (last, seen) else {
-            // The pane shows no box any more.
-            return Ok(());
+            // The pane shows no box any more, and only the next look tells
+            // whether it took the backspaces.
+            return if self.guarded() {
+                Err((DeliveryError::NoBox, true))
+            } else {
+                Ok(())
+            };
         };
         let Some(look) = self.look(&shown).map_err(|why| (why, late))? else {
             // The person typed behind the marker in this moment: nothing is
@@ -880,12 +1129,21 @@ impl HeldPane<'_> {
             return Ok(());
         };
         if left(&look.front) {
-            return Err((NOT_ERASED.to_string(), true));
+            return Err((DeliveryError::Rejected(NOT_ERASED.to_string()), true));
         }
         let ours = self.markers_at_the_end(&look.front.text);
         let front = input_box::front_before(&look.front.text, ours);
         self.front_space = Some(input_box::needs_space(&front, look.front.width));
-        self.backspace(1).map_err(|why| (why.to_string(), false))
+        self.backspace(1).map_err(|why| (why, false))?;
+        if !self.guarded() {
+            return Ok(());
+        }
+        self.loses(look.marker, true).map_err(|(why, _)| {
+            // Only the second marker may still stand there.
+            self.typed.text.push(look.marker);
+            self.typed.markers.push(look.marker);
+            (why, false)
+        })
     }
 
     /// The markers `text` ends with.
@@ -896,17 +1154,21 @@ impl HeldPane<'_> {
 
     /// Types a marker into the box `before` and waits until it shows. `None`:
     /// the person typed behind it, so it stays where it is.
-    fn look(&mut self, before: &InputBox) -> Result<Option<Look>, String> {
+    fn look(&mut self, before: &InputBox) -> Result<Option<Look>, DeliveryError> {
         let taken = |c: &char| before.text.contains(*c) || self.typed.text.contains(*c);
-        let marker = marker_for(taken).ok_or(NOT_ERASED)?;
-        self.type_marker(marker).map_err(|why| why.to_string())?;
+        let marker =
+            marker_for(taken).ok_or_else(|| DeliveryError::Rejected(NOT_ERASED.to_string()))?;
+        self.type_marker(marker)?;
         let look = wait_for_marker(
             || self.at.read(),
             &self.at.timing,
             marker,
             self.at.timing.marker_max,
         )
-        .map_err(|_| NOT_ERASED)?;
+        .map_err(|unseen| match unseen {
+            Unseen::NoBox if self.guarded() => DeliveryError::NoBox,
+            Unseen::NoBox | Unseen::TooLate => DeliveryError::Rejected(NOT_ERASED.to_string()),
+        })?;
         // With nothing typed behind it, the marker stands in front of what is
         // known to stand there, or between texts that stood side by side.
         let behind = self
@@ -936,7 +1198,7 @@ impl HeldPane<'_> {
     }
 
     fn type_marker(&mut self, marker: char) -> Result<(), DeliveryError> {
-        let sent = send_marker(&*self.at.sender, &self.at.pane, marker, &self.at.timing);
+        let sent = send_marker(self.sender(), &self.at.pane, marker, &self.at.timing);
         if matches!(sent, Ok(()) | Err(DeliveryError::TimedOut { .. })) {
             if sent.is_err() || self.typed.unsure > 0 {
                 self.typed.unsure += 1;
@@ -957,7 +1219,7 @@ impl HeldPane<'_> {
         while left > 0 {
             let batch = left.min(CALL_GRAPHEMES);
             let keys = BACKSPACE.repeat(batch);
-            match send_patiently(&*self.at.sender, &self.at.pane, &keys, &self.at.timing) {
+            match send_patiently(self.sender(), &self.at.pane, &keys, &self.at.timing) {
                 Ok(()) => {
                     self.typed.text = without_last(&self.typed.text, batch).to_string();
                     self.typed.unsure = self.typed.unsure.saturating_sub(batch);
@@ -1038,31 +1300,36 @@ fn wait_for_marker(
 
 /// Looks at a box that has not been looked at: types a marker, waits at most
 /// `show_max` for it to show alone, and returns what it showed. `Ok(None)`
-/// when the pane shows no box to look at; `Err(why)` when the look failed.
+/// when the pane shows no box to look at.
 fn look_ahead(
     deliverer: &dyn Deliverer,
     pane: &str,
     read_box: &dyn Fn() -> Option<InputBox>,
     timing: &Timing,
-) -> Result<Option<Look>, String> {
+) -> Result<Option<Look>, DeliveryError> {
     let Some(before) = read_box() else {
         return Ok(None);
     };
-    let marker = marker_for(|c| before.text.contains(*c))
-        .ok_or_else(|| "the input box holds every marker character".to_string())?;
+    let marker = marker_for(|c| before.text.contains(*c)).ok_or_else(|| {
+        DeliveryError::Rejected("the input box holds every marker character".to_string())
+    })?;
     match send_marker(deliverer, pane, marker, timing) {
         Ok(()) | Err(DeliveryError::TimedOut { .. }) => {}
-        Err(why) => return Err(why.to_string()),
+        Err(why) => return Err(why),
     }
     let look =
         wait_for_marker(read_box, timing, marker, timing.show_max).map_err(
             |unseen| match unseen {
-                Unseen::NoBox => "the pane stopped showing an input box".to_string(),
-                Unseen::TooLate => "the marker did not show in the input box".to_string(),
+                Unseen::NoBox => DeliveryError::NoBox,
+                Unseen::TooLate => {
+                    DeliveryError::Rejected("the marker did not show in the input box".to_string())
+                }
             },
         )?;
     if !stood_alone(&before.text, &look, None, "") {
-        return Err("the input box changed behind the marker".to_string());
+        return Err(DeliveryError::Rejected(
+            "the input box changed behind the marker".to_string(),
+        ));
     }
     Ok(Some(look))
 }
@@ -1300,6 +1567,12 @@ pub fn herdr_binary() -> String {
 }
 
 fn extract_reason(output: &[u8]) -> String {
+    herdr_error_code(output).unwrap_or_else(|| String::from_utf8_lossy(output).trim().to_string())
+}
+
+/// herdr's machine-readable error code from its structured refusal, if the
+/// output parses as one.
+pub(crate) fn herdr_error_code(output: &[u8]) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Envelope {
         error: ErrorBody,
@@ -1309,11 +1582,10 @@ fn extract_reason(output: &[u8]) -> String {
         code: String,
     }
 
-    let text = String::from_utf8_lossy(output).trim().to_string();
-    match serde_json::from_str::<Envelope>(&text) {
-        Ok(envelope) => envelope.error.code,
-        Err(_) => text,
-    }
+    let text = String::from_utf8_lossy(output);
+    serde_json::from_str::<Envelope>(text.trim())
+        .ok()
+        .map(|envelope| envelope.error.code)
 }
 
 /// Why starting a program failed, read from the kind the operating system gave.
@@ -1496,6 +1768,7 @@ mod tests {
             timing: Timing::fast(),
             ahead: Ahead::Unread,
             report: &|_| {},
+            box_only: false,
         };
         deliver(deliverer, submit, stt_tags, agent, pane, text, &typing)
     }
@@ -1514,6 +1787,33 @@ mod tests {
         assert_eq!(
             extract_reason(b"herdr: unknown flag --bogus\n"),
             "herdr: unknown flag --bogus"
+        );
+    }
+
+    /// The box guard sends nothing while the pane shows no box it can read,
+    /// and the toast beside it still goes through.
+    #[test]
+    fn a_box_only_deliverer_refuses_when_no_box_shows_and_non_sending_calls_still_go() {
+        let inner = FakeDeliverer::ok();
+        let guard = BoxOnly {
+            inner: &inner,
+            binary: "/no/herdr/to/read/the/box/with",
+        };
+        assert_eq!(guard.insert("w1:p2", "fix it"), Err(DeliveryError::NoBox));
+        assert_eq!(guard.submit("w1:p2", "fix it"), Err(DeliveryError::NoBox));
+        assert_eq!(
+            DeliveryError::NoBox.to_string(),
+            "the pane stopped showing an input box"
+        );
+        guard
+            .notify("Dictation still active", "w1:p2")
+            .expect("toast");
+        assert_eq!(
+            inner.calls(),
+            vec![Call::Notify(
+                "Dictation still active".to_string(),
+                "w1:p2".to_string()
+            )]
         );
     }
 
@@ -1736,7 +2036,7 @@ mod tests {
         preview.hold().update("spawn worker").expect("first");
         assert_eq!(
             preview.hold().update("spawn worker tasks"),
-            Err("pane_busy".to_string())
+            Err(DeliveryError::Rejected("pane_busy".to_string()))
         );
         assert_eq!(tracked(&preview), 12);
         preview.hold().erase_counted().expect("erase");
@@ -1766,7 +2066,7 @@ mod tests {
         preview.hold().update("spawn worker tas").expect("first");
         assert_eq!(
             preview.hold().update("spawn worker tasks in"),
-            Err("pane_busy".to_string())
+            Err(DeliveryError::Rejected("pane_busy".to_string()))
         );
         assert_eq!(tracked(&preview), 16);
         assert_eq!(
@@ -1789,7 +2089,7 @@ mod tests {
         preview.hold().update("spawn worker tas").expect("first");
         assert_eq!(
             preview.hold().update("spawn worker tasks in"),
-            Err("pane_busy".to_string())
+            Err(DeliveryError::Rejected("pane_busy".to_string()))
         );
         assert_eq!(tracked(&preview), 16);
         assert_eq!(

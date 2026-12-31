@@ -72,6 +72,13 @@ impl fmt::Display for PaneError {
 
 impl std::error::Error for PaneError {}
 
+impl PaneError {
+    /// Whether herdr reported that the pane does not exist.
+    pub(crate) fn pane_gone(&self) -> bool {
+        matches!(self, Self::Failed { code, .. } if code == "pane_not_found")
+    }
+}
+
 /// Runs `binary` with `argv`'s arguments (minus the program name), and filters
 /// its standard output. `binary` is an explicit parameter — this function does
 /// not resolve `HERDR_BIN_PATH` itself; that happens at the daemon call site.
@@ -135,10 +142,17 @@ fn run(arguments: &[String], binary: &str, bound: Duration) -> Result<String, Pa
         }
     };
     if !output.status.success() {
-        let code = match output.status.code() {
-            Some(code) => code.to_string(),
-            None => "killed by a signal".to_string(),
+        let body = if output.stdout.is_empty() {
+            &output.stderr
+        } else {
+            &output.stdout
         };
+        let code = crate::delivery::herdr_error_code(body).unwrap_or_else(|| {
+            output
+                .status
+                .code()
+                .map_or_else(|| "killed by a signal".to_string(), |code| code.to_string())
+        });
         return Err(PaneError::Failed {
             program: binary.to_string(),
             code,

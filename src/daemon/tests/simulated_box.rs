@@ -183,16 +183,18 @@ type Lag = Box<dyn FnMut(&str) -> u64 + Send>;
 /// The pane, its herdr and the person at the keyboard.
 struct Desk {
     dir: std::path::PathBuf,
-    screen: Arc<Mutex<Screen>>,
-    /// Keys on their way to the box, each with the milliseconds it takes.
-    queue: Mutex<mpsc::Sender<(u64, String)>>,
+    root: Arc<Mutex<Screen>>,
+    screens: Arc<Mutex<std::collections::BTreeMap<String, Arc<Mutex<Screen>>>>>,
+    /// Keys on their way to the box, each with its pane and the milliseconds
+    /// it takes.
+    queue: Mutex<mpsc::Sender<(u64, String, String)>>,
     pending: Arc<AtomicUsize>,
     lag: Mutex<Lag>,
     policy: Mutex<Policy>,
     /// What was sent, and `PERSON` with what the person typed in between.
     calls: Mutex<Vec<String>>,
     /// The word the person types behind the so-manyeth call from now on.
-    word: Mutex<Option<(usize, String)>>,
+    word: Mutex<Option<(usize, String, String)>>,
     toasts: Mutex<Vec<String>>,
     submitted: Mutex<Vec<String>>,
 }
@@ -202,9 +204,41 @@ fn held<T: ?Sized>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn paint(dir: &std::path::Path, screen: &Screen) {
-    std::fs::write(dir.join("next"), screen.draw()).expect("draw the screen");
-    std::fs::rename(dir.join("next"), dir.join("screen")).expect("show the screen");
+fn pane_file(dir: &std::path::Path, pane: &str, kind: &str) -> std::path::PathBuf {
+    if pane == PANE {
+        dir.join(kind)
+    } else {
+        dir.join(format!("{kind}-{pane}"))
+    }
+}
+
+fn paint(dir: &std::path::Path, pane: &str, screen: &Screen) {
+    let next = pane_file(dir, pane, "next");
+    std::fs::write(&next, screen.draw()).expect("draw the screen");
+    std::fs::rename(next, pane_file(dir, pane, "screen")).expect("show the screen");
+}
+
+fn offscreen_draw() -> String {
+    "● Opus 5.6 · API Usage Billing\n  transcript line\n  esc to cancel · ctrl+o to expand\n"
+        .to_string()
+}
+
+fn field_draw(text: &str) -> String {
+    format!("● Opus 5.6 · API Usage Billing\n⌕ {text}\n  esc to cancel · enter to search\n")
+}
+
+fn field_type(text: &str, keys: &str) -> String {
+    let mut out = text.to_string();
+    for key in keys.graphemes(true) {
+        if key.starts_with(DEL) {
+            if let Some((at, _)) = out.grapheme_indices(true).next_back() {
+                out = out[..at].to_string();
+            }
+        } else if !key.chars().any(char::is_control) {
+            out.push_str(key);
+        }
+    }
+    out
 }
 
 impl Desk {
@@ -214,26 +248,48 @@ impl Desk {
         let dir =
             std::env::temp_dir().join(format!("herdr-voice-desk-{}-{id}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("scratch dir");
-        paint(&dir, &screen);
-        let screen = Arc::new(Mutex::new(screen));
+        paint(&dir, PANE, &screen);
+        let mut screens = std::collections::BTreeMap::new();
+        let root = Arc::new(Mutex::new(screen));
+        screens.insert(PANE.to_string(), Arc::clone(&root));
+        let screens = Arc::new(Mutex::new(screens));
         let pending = Arc::new(AtomicUsize::new(0));
-        let (queue, keys) = mpsc::channel::<(u64, String)>();
+        let (queue, keys) = mpsc::channel::<(u64, String, String)>();
         thread::spawn({
-            let (screen, pending) = (Arc::clone(&screen), Arc::clone(&pending));
+            let (screens, pending) = (Arc::clone(&screens), Arc::clone(&pending));
             let dir = dir.clone();
             move || {
-                for (wait, keys) in keys {
+                for (wait, pane, keys) in keys {
                     thread::sleep(Duration::from_millis(wait));
-                    let mut screen = held(&screen);
-                    screen.type_in(&keys);
-                    paint(&dir, &screen);
+                    let hide = pane_file(&dir, &pane, "hide");
+                    let hidden = std::fs::read_to_string(&hide)
+                        .ok()
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                        .is_some_and(|n| n > 0);
+                    if hidden {
+                        let field = pane_file(&dir, &pane, "field");
+                        if let Ok(text) = std::fs::read_to_string(&field) {
+                            let text = field_type(&text, &keys);
+                            std::fs::write(&field, &text).expect("field");
+                            std::fs::write(pane_file(&dir, &pane, "noinput"), field_draw(&text))
+                                .expect("draw hidden screen");
+                        }
+                    } else {
+                        let screen = held(&screens).get(&pane).cloned();
+                        if let Some(screen) = screen {
+                            let mut screen = held(&screen);
+                            screen.type_in(&keys);
+                            paint(&dir, &pane, &screen);
+                        }
+                    }
                     pending.fetch_sub(1, Ordering::SeqCst);
                 }
             }
         });
         Arc::new(Self {
             dir,
-            screen,
+            root,
+            screens,
             queue: Mutex::new(queue),
             pending,
             lag: Mutex::new(Box::new(|_| 0)),
@@ -245,12 +301,28 @@ impl Desk {
         })
     }
 
+    fn add_pane(&self, pane: &str, screen: Screen) {
+        paint(&self.dir, pane, &screen);
+        held(&self.screens).insert(pane.to_string(), Arc::new(Mutex::new(screen)));
+    }
+
+    fn screen_of(&self, pane: &str) -> Arc<Mutex<Screen>> {
+        held(&self.screens)
+            .get(pane)
+            .cloned()
+            .expect("a pane's screen")
+    }
+
     /// Whoever types, the keys go through the pane's one queue.
     fn press(&self, keys: &str) {
+        self.press_on(PANE, keys);
+    }
+
+    fn press_on(&self, pane: &str, keys: &str) {
         let wait = (held(&self.lag))(keys);
         self.pending.fetch_add(1, Ordering::SeqCst);
         held(&self.queue)
-            .send((wait, keys.to_string()))
+            .send((wait, pane.to_string(), keys.to_string()))
             .expect("the box runs");
     }
 
@@ -261,15 +333,26 @@ impl Desk {
     }
 
     fn text(&self) -> String {
+        self.text_of(PANE)
+    }
+
+    fn text_of(&self, pane: &str) -> String {
         self.settle();
-        held(&self.screen).whole()
+        let screen = self.screen_of(pane);
+        let text = held(&screen).whole();
+        text
     }
 
     fn edit(&self, change: impl FnOnce(&mut Screen)) {
+        self.edit_of(PANE, change);
+    }
+
+    fn edit_of(&self, pane: &str, change: impl FnOnce(&mut Screen)) {
         self.settle();
-        let mut screen = held(&self.screen);
-        change(&mut screen);
-        paint(&self.dir, &screen);
+        let screen = self.screen_of(pane);
+        let mut guard = held(&screen);
+        change(&mut guard);
+        paint(&self.dir, pane, &guard);
     }
 
     /// How many erases of more than a marker were sent.
@@ -279,22 +362,84 @@ impl Desk {
     }
 
     fn person_after(&self, calls: usize, word: &str) {
-        *held(&self.word) = Some((calls, word.to_string()));
+        *held(&self.word) = Some((calls, PANE.to_string(), word.to_string()));
     }
 
     /// The box can be read so many times more.
     fn vanish_after(&self, reads: usize) {
-        std::fs::write(self.dir.join("reads"), reads.to_string()).expect("limit the reads");
+        std::fs::write(pane_file(&self.dir, PANE, "reads"), reads.to_string())
+            .expect("limit the reads");
     }
 
-    /// The next so many reads see no box; the one after shows it again.
+    /// The next so many reads fail, as a herdr that cannot read the pane.
+    fn fail_reads_for(&self, reads: usize) {
+        std::fs::write(pane_file(&self.dir, PANE, "failreads"), reads.to_string())
+            .expect("fail the reads");
+    }
+
+    fn hide_after(&self, reads: usize) {
+        let noinput = pane_file(&self.dir, PANE, "noinput");
+        for kind in ["field", "hide"] {
+            drop(std::fs::remove_file(pane_file(&self.dir, PANE, kind)));
+        }
+        std::fs::write(&noinput, offscreen_draw()).expect("draw hidden screen");
+        std::fs::write(pane_file(&self.dir, PANE, "hideafter"), reads.to_string())
+            .expect("hide after");
+    }
+    /// The next so many reads show a screen without an input box; the one
+    /// after shows the box again.
     fn hide_for(&self, reads: usize) {
-        std::fs::write(self.dir.join("hide"), reads.to_string()).expect("hide the box");
+        self.hide_on(PANE, reads, false);
+    }
+
+    /// The same, with a text field on the screen that takes what is typed.
+    fn hide_field_for(&self, reads: usize) {
+        self.hide_on(PANE, reads, true);
+    }
+
+    fn hide_on(&self, pane: &str, reads: usize, field: bool) {
+        let field_file = pane_file(&self.dir, pane, "field");
+        let noinput = pane_file(&self.dir, pane, "noinput");
+        if field {
+            std::fs::write(&field_file, "").expect("field");
+            std::fs::write(&noinput, field_draw("")).expect("draw hidden screen");
+        } else {
+            drop(std::fs::remove_file(&field_file));
+            std::fs::write(&noinput, offscreen_draw()).expect("draw hidden screen");
+        }
+        std::fs::write(pane_file(&self.dir, pane, "hide"), reads.to_string())
+            .expect("hide the box");
     }
 
     /// The box shows again at once.
     fn show_box(&self) {
-        drop(std::fs::remove_file(self.dir.join("hide")));
+        self.show_box_on(PANE);
+    }
+
+    fn show_box_on(&self, pane: &str) {
+        for kind in ["hide", "field", "hideafter"] {
+            drop(std::fs::remove_file(pane_file(&self.dir, pane, kind)));
+        }
+    }
+
+    /// The pane is closed: every read answers pane_not_found.
+    fn close_pane(&self) {
+        std::fs::write(pane_file(&self.dir, PANE, "gone"), b"1").expect("close the pane");
+    }
+
+    fn is_gone(&self, pane: &str) -> bool {
+        pane_file(&self.dir, pane, "gone").exists()
+    }
+
+    fn field_text(&self, pane: &str) -> String {
+        std::fs::read_to_string(pane_file(&self.dir, pane, "field")).unwrap_or_default()
+    }
+
+    fn hidden(&self) -> bool {
+        std::fs::read_to_string(pane_file(&self.dir, PANE, "hide"))
+            .ok()
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .is_some_and(|n| n > 0)
     }
 
     /// How many times herdr read the box.
@@ -321,21 +466,25 @@ impl Drop for Desk {
 struct DeskHerdr(Arc<Desk>);
 
 impl Deliverer for DeskHerdr {
-    fn insert(&self, _pane: &str, text: &str) -> Result<(), DeliveryError> {
+    fn insert(&self, pane: &str, text: &str) -> Result<(), DeliveryError> {
+        if self.0.is_gone(pane) {
+            held(&self.0.calls).push(text.to_string());
+            return Err(DeliveryError::Rejected("pane_not_found".to_string()));
+        }
         let verdict = (held(&self.0.policy))(text);
         held(&self.0.calls).push(text.to_string());
         match verdict {
-            Verdict::Take | Verdict::TimeOutTaken => self.0.press(text),
-            Verdict::TakeWith(keys) => self.0.press(&format!("{text}{keys}")),
+            Verdict::Take | Verdict::TimeOutTaken => self.0.press_on(pane, text),
+            Verdict::TakeWith(keys) => self.0.press_on(pane, &format!("{text}{keys}")),
             Verdict::Refuse | Verdict::Ignore | Verdict::TimeOutLost => {}
         }
         let mut word = held(&self.0.word);
-        if let Some((calls, _)) = word.as_mut() {
+        if let Some((calls, _, _)) = word.as_mut() {
             *calls -= 1;
         }
-        if let Some((_, word)) = word.take_if(|(calls, _)| *calls == 0) {
+        if let Some((_, at, word)) = word.take_if(|(calls, _, _)| *calls == 0) {
             held(&self.0.calls).push(format!("{PERSON}{word}"));
-            self.0.press(&word);
+            self.0.press_on(&at, &word);
         }
         match verdict {
             Verdict::Take | Verdict::TakeWith(_) | Verdict::Ignore => Ok(()),
@@ -361,6 +510,9 @@ struct Rig {
     runtime: Runtime,
     desk: Arc<Desk>,
     journal: Arc<RecordingJournal>,
+    /// Whether the pane's agent is Claude Code, whose missing input box the
+    /// place rules hold.
+    claude: bool,
 }
 
 impl Rig {
@@ -371,15 +523,28 @@ impl Rig {
     fn with(screen: Screen, timing: Timing) -> Self {
         let desk = Desk::new(screen);
         let herdr = desk.dir.join("herdr");
-        let (shown, reads) = (desk.dir.join("screen"), desk.dir.join("reads"));
-        let (hide, log) = (desk.dir.join("hide"), desk.dir.join("readlog"));
+        let dir = format!("{:?}", desk.dir);
         crate::script_fixture::write_executable(
             &herdr,
             &format!(
-                "#!/bin/sh\nprintf x >> {log:?}\nif [ -f {hide:?} ]; then read -r n < {hide:?}; \
-                 if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > {hide:?}; exit 1; fi; fi\n\
-                 if [ -f {reads:?} ]; then read -r n < {reads:?}; \
-                 [ \"$n\" -gt 0 ] || exit 1; echo $((n - 1)) > {reads:?}; fi\nexec cat {shown:?}\n"
+                "#!/bin/sh\nd={dir}\nprintf x >> \"$d/readlog\"\np=\"$3\"\n\
+                 case \"$p\" in {PANE}) sfx=;; *) sfx=\"-$p\";; esac\n\
+                 if [ -f \"$d/gone$sfx\" ]; then printf '%s\\n' \
+                 '{{\"error\":{{\"code\":\"pane_not_found\",\"message\":\"pane gone\"}}}}'; exit 1; fi\n\
+                 if [ -f \"$d/failreads$sfx\" ]; then read -r n < \"$d/failreads$sfx\"; \
+                 if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > \"$d/failreads$sfx.tmp\"; \
+                 mv \"$d/failreads$sfx.tmp\" \"$d/failreads$sfx\"; exit 1; fi; fi\n\
+                 if [ -f \"$d/reads$sfx\" ]; then read -r n < \"$d/reads$sfx\"; \
+                 [ \"$n\" -gt 0 ] || exit 1; echo $((n - 1)) > \"$d/reads$sfx\"; fi\n\
+                 if [ -f \"$d/hideafter$sfx\" ]; then read -r n < \"$d/hideafter$sfx\"; \
+                 if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > \"$d/hideafter$sfx.tmp\"; \
+                 mv \"$d/hideafter$sfx.tmp\" \"$d/hideafter$sfx\"; \
+                 else echo 1000000 > \"$d/hide$sfx\"; exec cat \"$d/noinput$sfx\"; fi; fi\n\
+                 if [ -f \"$d/hide$sfx\" ]; then read -r n < \"$d/hide$sfx\"; \
+                 if [ \"$n\" -gt 0 ]; then echo $((n - 1)) > \"$d/hide$sfx.tmp\"; \
+                 mv \"$d/hide$sfx.tmp\" \"$d/hide$sfx\"; \
+                 exec cat \"$d/noinput$sfx\"; fi; fi\n\
+                 exec cat \"$d/screen$sfx\"\n"
             ),
         );
         let (mut runtime, journal) =
@@ -396,14 +561,30 @@ impl Rig {
             runtime,
             desk,
             journal,
+            claude: false,
+        }
+    }
+
+    fn claude(mut self) -> Self {
+        self.claude = true;
+        self
+    }
+
+    fn agent(&self) -> &'static str {
+        if self.claude {
+            "claude"
+        } else {
+            "other"
         }
     }
 
     /// The key goes down: what `start_preview` does without a recorder.
     fn hold(&self) -> Arc<PreviewSession> {
-        let session = new_preview_session(&self.runtime, PANE);
-        held(&self.runtime.preview_sessions).insert(PANE.to_string(), Arc::clone(&session));
-        session
+        self.hold_on(PANE)
+    }
+
+    fn hold_on(&self, pane: &str) -> Arc<PreviewSession> {
+        new_preview_session(&self.runtime, pane, Some(self.agent()))
     }
 
     /// The key comes up and recognition fails, so the preview stays.
@@ -413,8 +594,12 @@ impl Rig {
 
     /// The hold ends and its text is delivered.
     fn deliver(&self) -> Reply {
+        self.deliver_on(PANE)
+    }
+
+    fn deliver_on(&self, pane: &str) -> Reply {
         *held(&self.runtime.hold) = crate::ptt::HoldState::Ending(crate::ptt::Hold {
-            target: PANE.to_string(),
+            target: pane.to_string(),
             cwd: None,
             agent: None,
             tab: None,
@@ -424,16 +609,24 @@ impl Rig {
             end_press: None,
             cancelled: false,
         });
-        let reply = self.take();
+        let reply = self.take_on(pane);
         *held(&self.runtime.hold) = crate::ptt::HoldState::Idle;
         reply
     }
 
     fn take(&self) -> Reply {
+        self.take_on(PANE)
+    }
+
+    fn take_on(&self, pane: &str) -> Reply {
         let mut take = take_for_recording("unused");
-        take.target = PANE.to_string();
-        take.agent = Some("claude".to_string());
-        take.path = self.desk.dir.join("take.wav");
+        take.target = pane.to_string();
+        take.agent = Some(self.agent().to_string());
+        take.path = self.desk.dir.join(if pane == PANE {
+            "take.wav".to_string()
+        } else {
+            format!("take-{pane}.wav")
+        });
         std::fs::write(&take.path, b"sound").expect("write the take");
         let reply = transcribe_take(&self.runtime, &take, "").0;
         if matches!(reply, Reply::Error(_)) {
@@ -470,6 +663,20 @@ impl Rig {
     fn cancel(&self) {
         // Nothing records here, so the recorder's part is left out.
         erase_previews(&self.runtime, &preview_sessions(&self.runtime), None);
+    }
+
+    fn parked(&self, pane: &str) -> usize {
+        self.runtime.parked.lock().get(pane).map_or(0, Vec::len)
+    }
+
+    fn park(&self) {
+        park_step(&self.runtime);
+    }
+
+    fn park_done(&self) {
+        for _ in 0..20 {
+            park_step(&self.runtime);
+        }
     }
 }
 
@@ -1101,6 +1308,7 @@ enum Hide {
     Returns,
     /// Out of sight until after the take has ended.
     End,
+    AfterRead,
 }
 
 /// The columns a row of the simulated box takes.
@@ -1362,7 +1570,7 @@ fn random_take(seed: u64) -> Result<(), String> {
             ahead.graphemes(true).count(),
             behind.graphemes(true).count(),
         );
-        let rig = Rig::with(screen, Timing::patient());
+        let rig = Rig::with(screen, Timing::patient()).claude();
         if arriving {
             rig.desk.press(&ahead[cut..]);
         }
@@ -1388,11 +1596,11 @@ fn random_take(seed: u64) -> Result<(), String> {
         }
         rig.desk.settle();
         // A box that cuts off the cursor's own line shows no marker.
-        if edit == CursorMoved && probed_front(&held(&rig.desk.screen)).is_none() {
+        if edit == CursorMoved && probed_front(&held(&rig.desk.root)).is_none() {
             return Ok(());
         }
         let (front, behind) = {
-            let screen = held(&rig.desk.screen);
+            let screen = held(&rig.desk.root);
             (screen.text.clone(), screen.behind.clone())
         };
         let reply = rig.deliver();
@@ -1443,17 +1651,25 @@ fn random_take(seed: u64) -> Result<(), String> {
         return Ok(());
     }
     let hide = if way.is_live() {
-        dice.pick(&[
+        let mut hide = dice.pick(&[
             Hide::None,
             Hide::None,
             Hide::None,
             Hide::OneRead,
             Hide::Returns,
             Hide::End,
-        ])
+            Hide::AfterRead,
+        ]);
+        if hide == Hide::AfterRead && way != Way::Final {
+            hide = Hide::None;
+        }
+        hide
     } else {
         Hide::None
     };
+    let field_closes = edit == Edit::None && !arriving && !late_update;
+    let field_closes =
+        field_closes && hide == Hide::None && trouble == Trouble::None && dice.roll(4) == 0;
     let returns_for = 1 + dice.roll(2);
     let space_only = matches!(
         edit,
@@ -1466,7 +1682,11 @@ fn random_take(seed: u64) -> Result<(), String> {
         } else {
             Timing::patient()
         },
-    );
+    )
+    .claude();
+    if field_closes {
+        rig.desk.hide_field_for(1_000_000);
+    }
     if trouble == Trouble::Ignores {
         // This box never empties, and nobody has to wait for it.
         rig.runtime.preview_timing.check_max = Duration::from_millis(300);
@@ -1511,7 +1731,7 @@ fn random_take(seed: u64) -> Result<(), String> {
         // A scrolled box whose preview hears an empty answer keeps its one
         // space: the answer touches neither the box nor herdr.
         rig.desk.settle();
-        if dice.roll(4) == 0 && !held(&rig.desk.screen).draw().contains("my-session") {
+        if dice.roll(4) == 0 && !held(&rig.desk.root).draw().contains("my-session") {
             let stood = rig.desk.text();
             let calls = held(&rig.desk.calls).len();
             let reads = rig.desk.reads();
@@ -1555,7 +1775,7 @@ fn random_take(seed: u64) -> Result<(), String> {
     // A space scrolled out of sight counts as typed, so an edit of it cannot
     // be told once the box scrolls past it.
     let tight = {
-        let screen = held(&rig.desk.screen);
+        let screen = held(&rig.desk.root);
         screen.rows().len() >= screen.height
     };
     let edit = match edit {
@@ -1580,7 +1800,7 @@ fn random_take(seed: u64) -> Result<(), String> {
     } else {
         composed(&preview)
     };
-    if !tripped && rig.desk.text() != format!("{ahead}{shown}{behind}") {
+    if !tripped && !field_closes && rig.desk.text() != format!("{ahead}{shown}{behind}") {
         return Err(format!("{case}: the updates left {:?}", rig.desk.text()));
     }
     let begun = match (way.is_live(), preview.rfind(' ')) {
@@ -1589,11 +1809,15 @@ fn random_take(seed: u64) -> Result<(), String> {
         (true, _) | (_, Option::None) => preview.graphemes(true).take(1).collect(),
         (_, Some(at)) => preview[..at].to_string(),
     };
+    if field_closes {
+        rig.desk.show_box();
+    }
     match hide {
         Hide::None => {}
         Hide::OneRead => rig.desk.hide_for(1),
         Hide::Returns => rig.desk.hide_for(1 + returns_for),
         Hide::End => rig.desk.hide_for(1_000_000),
+        Hide::AfterRead => rig.desk.hide_after(1),
     }
     rig.desk.edit(|screen| {
         let text = &mut screen.text;
@@ -1631,10 +1855,11 @@ fn random_take(seed: u64) -> Result<(), String> {
         }
     });
     if edit == CursorMoved {
-        rig.desk.press(&LEFT.repeat(1 + dice.roll(9)));
+        let left = LEFT.repeat(1 + dice.roll(9));
+        rig.desk.edit(|screen| screen.type_in(&left));
     }
     // A word changed out of sight is not the plugin's to notice.
-    let shown = crate::delivery::input_box::bare(&held(&rig.desk.screen).draw());
+    let shown = crate::delivery::input_box::bare(&held(&rig.desk.root).draw());
     let changed = preview.rfind(' ').map_or("", |at| &preview[at + 1..]);
     let changed = format!("ly{}", crate::delivery::input_box::bare(changed));
     if edit == WordChanged && !shown.contains(&changed) {
@@ -1660,14 +1885,14 @@ fn random_take(seed: u64) -> Result<(), String> {
     }
     let edited = rig.desk.text();
     // A box that cuts off the cursor's own line shows no marker.
-    if edit == CursorMoved && probed_front(&held(&rig.desk.screen)).is_none() {
+    if edit == CursorMoved && probed_front(&held(&rig.desk.root)).is_none() {
         return Ok(());
     }
     let (cursor_text, cursor_behind) = {
-        let screen = held(&rig.desk.screen);
+        let screen = held(&rig.desk.root);
         (screen.text.clone(), screen.behind.clone())
     };
-    let scrolled = height < 60 && !held(&rig.desk.screen).draw().contains("my-session");
+    let scrolled = height < 60 && !held(&rig.desk.root).draw().contains("my-session");
     let behind = if matches!(edit, Replaced | Begun | Emptied) {
         String::new()
     } else {
@@ -1719,7 +1944,7 @@ fn random_take(seed: u64) -> Result<(), String> {
     // end repeats, can leave some of the preview. The person's text and the
     // markers are checked all the same.
     let base_defect = {
-        let screen = held(&rig.desk.screen).clone();
+        let screen = held(&rig.desk.root).clone();
         let old =
             base_drops_inner_space(&screen, &latest) || base_scrolled_repeats(&screen, &latest);
         let new = way == Way::Hold && {
@@ -1735,7 +1960,11 @@ fn random_take(seed: u64) -> Result<(), String> {
 
     // The erase, with a herdr in trouble and a person who types a word.
     let mut calls = 0;
+    let desk = Arc::clone(&rig.desk);
     rig.desk.policy(move |keys| {
+        if desk.hidden() {
+            return Verdict::Take;
+        }
         calls += 1;
         match trouble {
             Trouble::Refuses { from, count } if (from..from + count).contains(&calls) => {
@@ -1752,7 +1981,7 @@ fn random_take(seed: u64) -> Result<(), String> {
             _ => Verdict::Take,
         }
     });
-    let typing = dice.roll(3) == 0 && edit != CursorMoved;
+    let typing = dice.roll(3) == 0 && edit != CursorMoved && hide == Hide::None;
     let first: String = latest.graphemes(true).take(2).collect();
     let word = if dice.roll(2) == 0 {
         "QX1 ".to_string()
@@ -1764,9 +1993,56 @@ fn random_take(seed: u64) -> Result<(), String> {
     }
     let calls_before_go = held(&rig.desk.calls).len();
     let reply = rig.go(way);
-    let after = rig.desk.text();
-    let calls = held(&rig.desk.calls).clone();
+    let mut after = rig.desk.text();
+    let mut calls = held(&rig.desk.calls).clone();
     *held(&rig.desk.word) = Option::None;
+    let mut released_failure = false;
+    let mut hidden_at_end = matches!(hide, Hide::End | Hide::AfterRead);
+    if hidden_at_end && way == Way::Final && rig.parked(PANE) == 0 {
+        return Err(format!("{case}: a hidden take did not park: {reply:?}"));
+    }
+    if rig.parked(PANE) > 0 {
+        if rig.desk.text() != edited {
+            return Err(format!(
+                "{case}: a parked box changed: {:?}",
+                rig.desk.text()
+            ));
+        }
+        if calls[calls_before_go..]
+            .iter()
+            .any(|call| call != "•" && call != &DEL.to_string())
+        {
+            return Err(format!("{case}: a parked take sent {calls:?}"));
+        }
+        if !matches!(reply, Some(Reply::Ok(_))) {
+            return Err(format!("{case}: a parked take answered {reply:?}"));
+        }
+        let lines = journalled(&rig.journal).len();
+        rig.desk.show_box();
+        for _ in 0..50 {
+            if rig.parked(PANE) == 0 {
+                break;
+            }
+            park_step(&rig.runtime);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if rig.parked(PANE) != 0 {
+            return Err(format!("{case}: the parked take never went in"));
+        }
+        released_failure = journalled(&rig.journal)[lines..]
+            .iter()
+            .any(|line| line.starts_with("delivery failed:"));
+        after = rig.desk.text();
+        calls = held(&rig.desk.calls).clone();
+        hidden_at_end = released_failure;
+    } else if hidden_at_end {
+        if after != edited {
+            return Err(format!("{case}: a hidden box changed: {after:?}"));
+        }
+        if calls.len() != calls_before_go {
+            return Err(format!("{case}: sent while hidden: {calls:?}"));
+        }
+    }
     let end = |text: &str| -> String {
         let from = text.char_indices().rev().nth(70).map_or(0, |(at, _)| at);
         text[from..].to_string()
@@ -1794,18 +2070,6 @@ fn random_take(seed: u64) -> Result<(), String> {
     let unlucky = typed_at.is_some_and(|at| calls[at + 1..].iter().any(|keys| keys.contains(DEL)));
     let marked = |text: &str| text.contains(['·', '•', '¤', '§', '¶', '†', '‡']);
     let cleared = matches!(edit, Replaced | Begun | Emptied);
-    let hidden_at_end = hide == Hide::End;
-    if hidden_at_end {
-        if rig.desk.text() != edited {
-            return fail("a hidden box changed", &rig.desk.text());
-        }
-        if held(&rig.desk.calls).len() != calls_before_go {
-            return fail("sent while hidden", &rig.desk.text());
-        }
-        if way == Way::Final && !matches!(reply, Some(Reply::Error(_))) {
-            return fail("not reported", &rig.desk.text());
-        }
-    }
     let around = |text: &str| {
         let front = match &own {
             Some(own) => own.clone(),
@@ -1862,32 +2126,34 @@ fn random_take(seed: u64) -> Result<(), String> {
                 || (tripped && left.trim().is_empty())
         })
     };
-    if let Some(Reply::Ok(_)) = reply {
-        if marked(&after) {
-            return fail("a marker stayed", &after);
-        }
-        let middle = format!("{}{FINAL} ", if final_space { " " } else { "" });
-        if own.is_some() && !clean(&after, &middle) {
-            return fail("typed in the wrong place", &after);
-        }
-        if own.is_none() && edit != CursorMoved && !tripped && !late_update && !base_defect {
-            let expected = format!(
-                "{cursor_text}{}{FINAL} {cursor_behind}",
-                if final_space { " " } else { "" }
-            );
-            if after != expected {
-                return fail("typed without the space the front asks for", &after);
+    if !released_failure {
+        if let Some(Reply::Ok(_)) = reply {
+            if marked(&after) {
+                return fail("a marker stayed", &after);
             }
+            let middle = format!("{}{FINAL} ", if final_space { " " } else { "" });
+            if own.is_some() && !clean(&after, &middle) {
+                return fail("typed in the wrong place", &after);
+            }
+            if own.is_none() && edit != CursorMoved && !tripped && !late_update && !base_defect {
+                let expected = format!(
+                    "{cursor_text}{}{FINAL} {cursor_behind}",
+                    if final_space { " " } else { "" }
+                );
+                if after != expected {
+                    return fail("typed without the space the front asks for", &after);
+                }
+            }
+            // After a failed or a late update a moved cursor can stand right behind
+            // the whole of what the box got.
+            let sure = edit != CursorMoved || !(tripped || late_update);
+            if own.is_none() && way == Way::Final && sure && bare_len(&preview) >= 60 {
+                return fail("typed behind a changed preview", &after);
+            }
+            return Ok(());
         }
-        // After a failed or a late update a moved cursor can stand right behind
-        // the whole of what the box got.
-        let sure = edit != CursorMoved || !(tripped || late_update);
-        if own.is_none() && way == Way::Final && sure && bare_len(&preview) >= 60 {
-            return fail("typed behind a changed preview", &after);
-        }
-        return Ok(());
     }
-    if trouble == Trouble::None && reply.is_some() && !hidden_at_end {
+    if trouble == Trouble::None && reply.is_some() && !hidden_at_end && !released_failure {
         // What a failed update left out of sight cannot be told either, and of a
         // letter or two it left, one kept back by a hidden space is the whole.
         if own.is_some() && !(tripped && (scrolled || space_only)) && !base_defect {
@@ -4293,4 +4559,1725 @@ fn a_scrolled_box_that_shows_the_text_before_an_erase_is_read_again() {
     let reply = rig.finish();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
     assert_eq!(rig.desk.text(), "NOTE the final words ");
+}
+
+/// A hidden box from the start is probed once, toasted once while the
+/// recording runs, and its final text waits for the box.
+#[test]
+fn a_hidden_box_probes_once_toasts_once_and_parks_the_final_text() {
+    let rig = Rig::new("NOTE", 60, 20).claude();
+    rig.desk.hide_for(1_000_000);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(*held(&rig.desk.calls), vec!["•".to_string()]);
+    assert_eq!(
+        held(&rig.desk.toasts).len(),
+        1,
+        "{:?}",
+        held(&rig.desk.toasts)
+    );
+    assert!(held(&rig.desk.toasts)[0].contains("w1:p1"));
+    let calls = held(&rig.desk.calls).len();
+    session.show("fix it more");
+    assert_eq!(
+        held(&rig.desk.calls).len(),
+        calls,
+        "no second preview probe"
+    );
+    assert_eq!(held(&rig.desk.toasts).len(), 1, "one toast per take");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(
+        &held(&rig.desk.calls)[calls..],
+        ["•".to_string()],
+        "only the probe before the final text"
+    );
+    assert_eq!(held(&rig.desk.toasts).len(), 1, "still one toast");
+    assert_eq!(rig.parked(PANE), 1);
+    assert_eq!(rig.desk.text(), "NOTE", "nothing typed while hidden");
+    assert!(journalled(&rig.journal)
+        .iter()
+        .any(|line| line == "delivering: the final words"));
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// A dictated `1` with no place to type never reaches the permission
+/// prompt; once the box shows it holds `1 `.
+#[test]
+fn a_dictated_1_with_no_box_never_reaches_the_prompt() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "1");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(*held(&rig.desk.calls), vec!["•".to_string()]);
+    assert_eq!(rig.parked(PANE), 1);
+    assert_eq!(rig.desk.text(), "NOTE", "1 never reached the prompt");
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE 1 ");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// A question dialog has a text field the probe shows; the preview
+/// goes into it by count and the final words replace it, with no toast.
+#[test]
+fn a_question_dialog_gets_the_probe_and_the_words_and_no_toast() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    rig.desk.hide_field_for(1_000_000);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(
+        *held(&rig.desk.calls),
+        vec!["•".to_string(), DEL.to_string(), "fix it".to_string()]
+    );
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "fix it");
+    assert!(held(&rig.desk.toasts).is_empty());
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "the final words ");
+    assert!(held(&rig.desk.toasts).is_empty(), "no toast in a dialog");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// A box out of sight after the first preview text (ctrl+o, or a
+/// search field in its place) is not probed, raises one toast, parks the final
+/// text, and leaves the search field empty.
+#[test]
+fn a_hidden_box_after_the_preview_is_not_probed_and_parks_the_final_text() {
+    for field in [false, true] {
+        let rig = Rig::new("NOTE", 60, 20).claude();
+        let session = rig.hold();
+        session.show("fix it");
+        assert_eq!(rig.desk.text(), "NOTE fix it");
+        if field {
+            rig.desk.hide_field_for(1_000_000);
+        } else {
+            rig.desk.hide_for(1_000_000);
+        }
+        let calls = held(&rig.desk.calls).len();
+        session.show("fix it now");
+        assert_eq!(held(&rig.desk.calls).len(), calls, "field={field}: sent");
+        assert_eq!(held(&rig.desk.toasts).len(), 1, "field={field}: toast");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "field={field}: {reply:?}");
+        assert_eq!(held(&rig.desk.calls).len(), calls, "field={field}: probed");
+        assert_eq!(rig.parked(PANE), 1, "field={field}");
+        assert_eq!(rig.desk.text(), "NOTE fix it", "field={field}");
+        assert_eq!(held(&rig.desk.toasts).len(), 1, "field={field}");
+        if field {
+            assert_eq!(
+                rig.desk.field_text(PANE),
+                "",
+                "the search field stays empty"
+            );
+        }
+        rig.desk.show_box();
+        rig.park_done();
+        assert_eq!(rig.desk.text(), "NOTE the final words ", "field={field}");
+        assert_eq!(rig.parked(PANE), 0, "field={field}");
+    }
+}
+
+/// A parked text in pane A goes in before a later take's preview and
+/// final text; a dictation into pane B goes in as always meanwhile.
+#[test]
+fn a_parked_text_goes_in_before_a_later_preview_and_its_final_text() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.desk.add_pane("w1:p2", Screen::new("TOP", 60, 20));
+    rig.desk.hide_on(PANE, 1_000_000, false);
+    say(&mut rig, "first parked text");
+    let reply = rig.take();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    rig.runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+        "second words".to_string(),
+    ))));
+    let reply = rig.take_on("w1:p2");
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text_of("w1:p2"), "TOP second words ");
+    rig.desk.show_box();
+    let session = rig.hold();
+    let calls = held(&rig.desk.calls).len();
+    session.show("draft words");
+    assert_eq!(
+        held(&rig.desk.calls).len(),
+        calls,
+        "the preview waits behind the parked text"
+    );
+    assert_eq!(rig.desk.text(), "NOTE");
+    rig.park();
+    assert_eq!(rig.desk.text(), "NOTE first parked text ");
+    session.show("draft words");
+    assert_eq!(rig.desk.text(), "NOTE first parked text draft words");
+    rig.runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+        FINAL.to_string()
+    ))));
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE first parked text the final words ");
+    let all = held(&rig.desk.calls).clone();
+    let at = |needle: &str| {
+        all.iter()
+            .position(|call| call.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in {all:?}"))
+    };
+    assert!(at("first parked text") < at("draft words"), "{all:?}");
+    assert!(
+        at("draft words")
+            < all
+                .iter()
+                .rposition(|call| call.contains(FINAL))
+                .expect("final"),
+        "{all:?}"
+    );
+}
+
+/// `cancel` drops a parked text with a journal line and answers as
+/// today; it never goes in when the box comes back; with the box back before
+/// `cancel` its preview is erased too.
+#[test]
+fn cancel_drops_a_parked_text_and_its_preview() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(120);
+    rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    let recorder = silent_recorder();
+    let lines = journalled(&rig.journal).len();
+    let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+    assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
+    assert_eq!(rig.parked(PANE), 0);
+    let added = journalled(&rig.journal)[lines..].to_vec();
+    assert!(
+        added
+            .iter()
+            .any(|line| line.starts_with("parked text dropped: pane=w1:p1")),
+        "{added:?}"
+    );
+    assert!(
+        preview_has_text(&rig.runtime, Some(PANE)),
+        "the preview stays tracked while the box is hidden"
+    );
+    let started = answer(
+        &request(
+            "dictate",
+            br#"{"focused_pane_id":"w1:p1","focused_pane_agent":"claude"}"#,
+        ),
+        &recorder,
+        &rig.runtime,
+    )
+    .0;
+    assert_eq!(started, Reply::Ok("recording for w1:p1".to_string()));
+    drop(recorder.cancel());
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    assert!(!rig.desk.text().contains(FINAL));
+
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(120);
+    rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    rig.desk.show_box();
+    let recorder = silent_recorder();
+    let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+    assert_eq!(reply, Reply::Ok("nothing to cancel".to_string()));
+    assert_eq!(rig.parked(PANE), 0);
+    assert_eq!(rig.desk.text(), "NOTE");
+    assert!(!rig.desk.text().contains(FINAL));
+}
+
+/// The person typed ` ok` behind the parked preview: the box stays as
+/// they left it and the changed-box toast says where the text is.
+#[test]
+fn a_changed_box_after_the_park_stays_and_the_toast_says_where_the_text_is() {
+    let rig = Rig::new("NOTE", 60, 20).claude();
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    rig.desk.show_box();
+    rig.desk.press(" ok");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it ok");
+    rig.park();
+    assert_eq!(rig.desk.text(), "NOTE fix it ok");
+    assert_eq!(rig.parked(PANE), 0);
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 2, "{toasts:?}");
+    let changed = toasts.last().expect("the changed-box toast");
+    assert!(changed.contains("w1:p1"), "{changed}");
+    assert_ne!(&toasts[0], changed, "{toasts:?}");
+    let lines = journalled(&rig.journal);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "delivering: the final words"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("delivery failed: pane=w1:p1")
+                && line.contains("the input box changed during dictation")),
+        "{lines:?}"
+    );
+}
+
+/// Another agent and a shell pane keep today's calls, byte for byte.
+#[test]
+fn another_agent_and_a_shell_pane_keep_todays_calls() {
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.runtime.preview_timing.box_max = Duration::from_millis(120);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    let calls = held(&rig.desk.calls).clone();
+    let toasts = held(&rig.desk.toasts).len();
+    let reply = rig.finish();
+    assert_eq!(*held(&rig.desk.calls), calls, "no probe for another agent");
+    assert_eq!(held(&rig.desk.toasts).len(), toasts + 1);
+    let Reply::Error(why) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(why.contains(crate::delivery::NOT_ERASED), "{why}");
+    assert_eq!(rig.parked(PANE), 0);
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+
+    let mut screen = Screen::new("", 60, 20);
+    screen.shell = Some("$ ls\nsrc  tests\n".to_string());
+    let mut rig = Rig::with(screen, Timing::patient());
+    rig.runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+        FINAL.to_string()
+    ))));
+    let reply = rig.take();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(*held(&rig.desk.calls), vec![format!("{FINAL} ")]);
+    assert_eq!(rig.desk.text(), format!("{FINAL} "));
+}
+
+/// One failed read while parked ends nothing; a closed pane ends the
+/// wait with one journal line, one toast and no further reads.
+#[test]
+fn a_closed_pane_ends_the_park_and_one_failed_read_does_not() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "a parked text");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    let lines = journalled(&rig.journal).len();
+    let toasts = held(&rig.desk.toasts).len();
+    rig.desk.vanish_after(0);
+    rig.park();
+    assert_eq!(rig.parked(PANE), 1, "a failed read ends nothing");
+    assert_eq!(journalled(&rig.journal).len(), lines);
+    assert_eq!(held(&rig.desk.toasts).len(), toasts);
+    std::fs::remove_file(rig.desk.dir.join("reads")).expect("reads back");
+    rig.desk.close_pane();
+    rig.park();
+    assert_eq!(rig.parked(PANE), 0);
+    let added = journalled(&rig.journal)[lines..].to_vec();
+    assert_eq!(added.len(), 1, "{added:?}");
+    assert!(
+        added[0].starts_with("delivery failed: pane=w1:p1"),
+        "{added:?}"
+    );
+    let now = held(&rig.desk.toasts).clone();
+    assert_eq!(now.len(), toasts + 1, "{now:?}");
+    assert!(now.last().unwrap().contains("w1:p1"), "{now:?}");
+    let reads = rig.desk.reads();
+    rig.park_done();
+    assert_eq!(rig.desk.reads(), reads, "no read after the pane is gone");
+}
+
+/// The daemon's stop does not wait for a parked text, which is in
+/// the journal and nowhere else.
+#[test]
+fn the_stop_leaves_a_parked_text_in_the_journal_and_returns_at_once() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "a parked text");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    let lines = journalled(&rig.journal);
+    assert!(
+        lines.iter().any(|line| line == "delivering: a parked text"),
+        "{lines:?}"
+    );
+    let recorder = silent_recorder();
+    let began = std::time::Instant::now();
+    finish_on_shutdown(&recorder, &rig.runtime);
+    // The parked thread waits a second between ticks; the stop must not wait.
+    assert!(
+        began.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(rig.parked(PANE), 1, "in memory only until the box shows");
+    assert!(
+        !journalled(&rig.journal)
+            .iter()
+            .any(|line| line.starts_with("delivery failed:")),
+        "{:?}",
+        journalled(&rig.journal)
+    );
+    rig.desk.show_box();
+    rig.park_done();
+}
+
+/// A final text whose pane cannot be read for longer than the limit parks and
+/// sends nothing; it goes in once the reads work and the box shows.
+#[test]
+fn a_final_text_whose_reads_keep_failing_parks_and_goes_in_when_the_box_shows() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(60);
+    say(&mut rig, "1");
+    rig.desk.vanish_after(0);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert!(held(&rig.desk.calls).is_empty(), "nothing sent blind");
+    assert_eq!(rig.desk.text(), "NOTE");
+    assert_eq!(rig.parked(PANE), 1);
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(
+        toasts[0].starts_with("Dictation still active: w1:p1"),
+        "{toasts:?}"
+    );
+    std::fs::remove_file(rig.desk.dir.join("reads")).expect("reads back");
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE 1 ");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// A preview whose pane cannot be read for longer than the limit sends
+/// nothing and raises the take's toast; once the reads work the next answer
+/// goes in.
+#[test]
+fn a_preview_whose_reads_keep_failing_sends_nothing_until_they_work() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(60);
+    rig.desk.vanish_after(0);
+    let session = rig.hold();
+    session.show("fix it");
+    assert!(held(&rig.desk.calls).is_empty(), "nothing sent blind");
+    assert_eq!(rig.desk.text(), "NOTE");
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(
+        toasts[0].starts_with("Dictation still active: w1:p1"),
+        "{toasts:?}"
+    );
+    std::fs::remove_file(rig.desk.dir.join("reads")).expect("reads back");
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    assert_eq!(held(&rig.desk.toasts).len(), 1);
+}
+
+/// A take whose reads fail once and then work raises no toast: a failed read
+/// is tried again before the take is held back.
+#[test]
+fn a_take_whose_reads_fail_once_and_then_work_raises_no_toast() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    rig.desk.fail_reads_for(1);
+    let session = rig.hold();
+    session.show("fix it");
+    assert!(
+        held(&rig.desk.toasts).is_empty(),
+        "{:?}",
+        held(&rig.desk.toasts)
+    );
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+}
+
+/// A final text for a pane that is gone is a failed delivery with the
+/// closed-pane toast, and nothing is sent.
+#[test]
+fn a_final_text_for_a_gone_pane_fails_with_the_closed_pane_toast_and_sends_nothing() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "1");
+    rig.desk.close_pane();
+    let reply = rig.take();
+    let Reply::Error(why) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(why.contains("the pane is closed"), "{why}");
+    assert!(why.contains("text: 1"), "{why}");
+    assert!(held(&rig.desk.calls).is_empty(), "nothing sent");
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(
+        toasts[0].starts_with("Dictation failed: w1:p1"),
+        "{toasts:?}"
+    );
+    let lines = journalled(&rig.journal);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "delivery failed: pane=w1:p1 reason=the pane is closed"),
+        "{lines:?}"
+    );
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// A second take in the same pane probes for itself and raises its own toast:
+/// nothing of the first take carries over.
+#[test]
+fn a_second_take_in_the_same_pane_probes_for_itself_and_raises_its_own_toast() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.desk.hide_for(1_000_000);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(*held(&rig.desk.calls), vec!["•".to_string()]);
+    assert_eq!(held(&rig.desk.toasts).len(), 1);
+    rig.fail();
+    say(&mut rig, "second take");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    assert_eq!(
+        *held(&rig.desk.calls),
+        vec!["•".to_string(), "•".to_string()],
+        "the second take probes for itself"
+    );
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 2, "{toasts:?}");
+}
+
+/// A box that goes out of sight between the place check and the typing gets
+/// nothing: the text parks, raises the take's toast, and goes in once the box
+/// shows.
+#[test]
+fn a_box_that_goes_out_of_sight_before_the_typing_parks_the_text() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(60);
+    say(&mut rig, "1");
+    rig.desk.vanish_after(1);
+    let reply = rig.take();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert!(
+        held(&rig.desk.calls).is_empty(),
+        "nothing sent while the box was hidden"
+    );
+    assert_eq!(rig.parked(PANE), 1);
+    assert_eq!(held(&rig.desk.toasts).len(), 1);
+    std::fs::remove_file(rig.desk.dir.join("reads")).expect("reads back");
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE 1 ");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// A long text whose box goes out of sight behind its first piece is a failed
+/// delivery: the rest is not sent, the journal and the toast say why, and the
+/// reply carries the text.
+#[test]
+fn a_long_text_whose_box_vanishes_behind_a_piece_fails_without_the_rest() {
+    let long = "word ".repeat(200);
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.show_max = Duration::from_millis(200);
+    say(&mut rig, &long);
+    let desk = Arc::clone(&rig.desk);
+    rig.desk.policy(move |keys| {
+        if keys.contains("word") {
+            std::fs::write(desk.dir.join("reads"), "0").expect("reads fail from here");
+        }
+        Verdict::Take
+    });
+    let reply = rig.take();
+    let Reply::Error(why) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(
+        why.contains("the pane stopped showing an input box"),
+        "{why}"
+    );
+    assert!(why.contains("word"), "{why}");
+    let calls = held(&rig.desk.calls).clone();
+    assert_eq!(
+        calls.iter().filter(|call| call.contains("word")).count(),
+        1,
+        "{calls:?}"
+    );
+    let lines = journalled(&rig.journal);
+    assert!(
+        lines.iter().any(|line| {
+            line == "delivery failed: pane=w1:p1 reason=the pane stopped showing an input box"
+        }),
+        "{lines:?}"
+    );
+    let toasts = held(&rig.desk.toasts).clone();
+    assert!(
+        toasts
+            .iter()
+            .any(|toast| toast.starts_with("Delivery failed: w1:p1:")),
+        "{toasts:?}"
+    );
+}
+
+/// `cancel` does not log a parked text as dropped while its text is going
+/// in: the text leaves the queue before the pane's lock is let go.
+#[test]
+fn cancel_does_not_drop_a_parked_text_that_is_already_being_typed() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "a parked text");
+    rig.desk.hide_for(1_000_000);
+    assert!(matches!(rig.dictate(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    rig.desk.settle();
+    rig.desk.show_box();
+    let (entered, was_entered) = mpsc::channel();
+    let (released, wait_for_release) = mpsc::channel::<()>();
+    rig.desk.policy(move |keys| {
+        if keys.contains("a parked text") {
+            entered.send(()).expect("entered");
+            wait_for_release.recv().expect("released");
+        }
+        Verdict::Take
+    });
+    let recorder = silent_recorder();
+    std::thread::scope(|scope| {
+        let releasing = scope.spawn(|| rig.park());
+        was_entered
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the release reached its text call");
+        let cancelling = scope.spawn(|| answer(&request("cancel", b""), &recorder, &rig.runtime));
+        // Let `cancel` reach the pane's lock and wait there.
+        std::thread::sleep(Duration::from_millis(100));
+        released.send(()).expect("release the text call");
+        cancelling.join().expect("cancel");
+        releasing.join().expect("release");
+    });
+    let lines = journalled(&rig.journal);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("parked text dropped:")),
+        "{lines:?}"
+    );
+    assert_eq!(rig.desk.text(), "NOTE a parked text ");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// The parked-text waiter sleeps while nothing is parked and wakes for the
+/// first parked text.
+#[test]
+fn the_parked_waiter_waits_until_the_first_text_is_parked() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    let parked = Arc::clone(&rig.runtime.parked);
+    let (noticed, woken) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        parked.wait_until_parked();
+        noticed.send(()).expect("noticed");
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        woken.try_recv().is_err(),
+        "the waiter woke with nothing parked"
+    );
+    rig.desk.hide_for(1_000_000);
+    say(&mut rig, "a parked text");
+    assert!(matches!(rig.dictate(), Reply::Ok(_)));
+    woken
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the waiter wakes for the first parked text");
+    waiter.join().expect("waiter");
+}
+
+/// A preview answer whose place check saw the box sends nothing once the box
+/// is out of sight; the take's toast says so, and the next answer types once
+/// the box is back.
+#[test]
+fn a_preview_answer_with_no_box_after_the_place_check_sends_nothing() {
+    let rig = Rig::new("NOTE", 60, 20).claude();
+    rig.desk.hide_after(1);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert!(
+        held(&rig.desk.calls).is_empty(),
+        "{:?}",
+        held(&rig.desk.calls)
+    );
+    assert_eq!(rig.desk.text(), "NOTE");
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(toasts[0].contains(PANE), "{toasts:?}");
+    rig.desk.show_box();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+}
+
+/// A final text whose preview stands in the box, when the box leaves before
+/// the erase, parks with its preview tracked and goes in once the box returns.
+#[test]
+fn a_final_text_whose_box_leaves_before_the_erase_parks_with_its_preview() {
+    for failed_read in [false, true] {
+        let mut rig = Rig::new("NOTE", 60, 20).claude();
+        rig.runtime.preview_timing.box_max = Duration::from_millis(120);
+        rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "NOTE fix it");
+        if failed_read {
+            rig.desk.vanish_after(1);
+        } else {
+            rig.desk.hide_after(1);
+        }
+        let reply = rig.finish();
+        assert!(
+            matches!(reply, Reply::Ok(_)),
+            "failed_read={failed_read}: {reply:?}"
+        );
+        assert_eq!(rig.parked(PANE), 1, "failed_read={failed_read}");
+        assert_eq!(rig.desk.text(), "NOTE fix it", "failed_read={failed_read}");
+        if failed_read {
+            std::fs::remove_file(rig.desk.dir.join("reads")).expect("reads back");
+        } else {
+            rig.desk.show_box();
+        }
+        rig.park_done();
+        assert_eq!(
+            rig.desk.text(),
+            "NOTE the final words ",
+            "failed_read={failed_read}"
+        );
+        assert_eq!(rig.parked(PANE), 0, "failed_read={failed_read}");
+    }
+}
+
+/// A take whose first answer is silence does not lose sight of a preview kept
+/// in a hidden box: its words replace it once the box is back.
+#[test]
+fn silence_at_a_takes_start_keeps_a_preview_in_a_hidden_box_tracked() {
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty()).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(60);
+    rig.hold().show("fix it");
+    rig.desk.settle();
+    rig.desk.hide_for(1_000_000);
+    assert!(matches!(rig.finish(), Reply::Ok(_)));
+    let (cancel, recorder) = (request("cancel", b""), silent_recorder());
+    drop(answer(&cancel, &recorder, &rig.runtime));
+    let session = rig.hold();
+    session.show("");
+    session.show("new words");
+    rig.desk.show_box();
+    session.show("new words now");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE new words now");
+    assert!(matches!(rig.finish(), Reply::Ok(_)));
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+}
+
+/// A question dialog that closes right behind the probe leaves the first words
+/// to the input box, where the final text replaces them.
+#[test]
+fn a_dialog_that_closes_behind_the_probe_leaves_one_preview_in_the_box() {
+    let rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty()).claude();
+    rig.desk.hide_field_for(1_000_000);
+    let session = rig.hold();
+    let desk = Arc::clone(&rig.desk);
+    let mut open = true;
+    rig.desk.policy(move |keys| {
+        if open && keys == DEL.to_string() {
+            open = false;
+            desk.show_box();
+            return Verdict::Ignore;
+        }
+        Verdict::Take
+    });
+    session.show("fix it");
+    rig.desk.settle();
+    session.show("fix it now");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it now");
+    assert!(matches!(rig.finish(), Reply::Ok(_)));
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+}
+
+/// A view that swallows the backspaces of `cancel` and closes again within its
+/// wait leaves no rest of the preview.
+#[test]
+fn cancel_looks_again_when_the_box_left_behind_its_backspaces() {
+    let mut rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty()).claude();
+    rig.hold().show("fix it");
+    rig.desk.settle();
+    rig.desk.hide_for(1_000_000);
+    assert!(matches!(rig.finish(), Reply::Ok(_)));
+    rig.runtime.preview_timing.box_max = Duration::from_secs(20);
+    rig.desk.show_box();
+    let desk = Arc::clone(&rig.desk);
+    let mut swallowed = false;
+    rig.desk.policy(move |keys| {
+        if !swallowed && keys.chars().count() > 1 && keys.chars().all(|key| key == DEL) {
+            swallowed = true;
+            desk.hide_for(4);
+            return Verdict::Ignore;
+        }
+        Verdict::Take
+    });
+    let (cancel, recorder) = (request("cancel", b""), silent_recorder());
+    drop(answer(&cancel, &recorder, &rig.runtime));
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE");
+    let lines = journalled(&rig.journal);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("preview not erased:")),
+        "{lines:?}"
+    );
+}
+
+/// Whichever read of a delivery is the last to show the box, the final text
+/// stands there once in the end and the person's text is whole. Sixteen takes,
+/// one after the other, need about 8 seconds.
+#[test]
+fn a_box_that_leaves_behind_any_read_of_a_delivery_costs_no_text() {
+    let mut parked = 0;
+    for reads in 1..=16 {
+        let rig = Rig::with(Screen::new("NOTE", 60, 20), Timing::hasty()).claude();
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.settle();
+        rig.desk.hide_after(reads);
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{reads} reads: {reply:?}");
+        parked += rig.parked(PANE);
+        rig.desk.show_box();
+        rig.park_done();
+        assert_eq!(rig.desk.text(), "NOTE the final words ", "{reads} reads");
+        assert_eq!(rig.parked(PANE), 0, "{reads} reads");
+    }
+    assert!((4..16).contains(&parked), "{parked} of 16 parked");
+}
+
+/// A parked text whose box leaves between the release's read and its erase
+/// stays parked instead of failing.
+#[test]
+fn a_parked_text_whose_box_leaves_before_the_erase_stays_parked() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(150);
+    rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    // The release's own read shows the box; every read after it shows no box.
+    rig.desk.hide_after(1);
+    rig.park();
+    assert_eq!(rig.parked(PANE), 1, "the text stays parked");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    let lines = journalled(&rig.journal);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("delivery failed:")),
+        "{lines:?}"
+    );
+}
+
+/// A probe whose marker the hidden screen swallowed sends no backspace: the
+/// box that comes back keeps its text, and the parked text goes in behind it.
+#[test]
+fn a_probe_whose_marker_did_not_show_sends_no_backspace() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    say(&mut rig, "fix it");
+    rig.desk.hide_on(PANE, 1_000_000, false);
+    let count = rig.desk.dir.join("count");
+    std::fs::write(&count, "0").expect("count");
+    let dir = format!("{:?}", rig.desk.dir);
+    let script = format!(
+        "#!/bin/sh\nd={dir}\nprintf x >> \"$d/readlog\"\np=\"$3\"\ncase \"$p\" in {PANE}) sfx=;; *) sfx=\"-$p\";; esac\n\
+         read -r n < \"$d/count\"\necho $((n + 1)) > \"$d/count\"\n\
+         if [ \"$n\" -lt 1 ]; then exec cat \"$d/noinput$sfx\"; fi\n\
+         exec cat \"$d/screen$sfx\"\n"
+    );
+    crate::script_fixture::write_executable(
+        std::path::Path::new(&rig.runtime.herdr_binary),
+        &script,
+    );
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE");
+    assert_eq!(
+        *held(&rig.desk.calls),
+        vec!["•".to_string()],
+        "no backspace for a swallowed marker"
+    );
+    assert_eq!(held(&rig.desk.toasts).len(), 1);
+    assert_eq!(rig.parked(PANE), 1);
+    rig.desk.show_box();
+    rig.park();
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it ");
+}
+
+/// A preview that went into a text field is forgotten when the box shows, at
+/// the final text, at a parked release, and at a preview answer.
+#[test]
+fn a_preview_in_a_text_field_is_forgotten_when_the_box_shows() {
+    let run = |before: &str, draft: Option<&str>, parked: bool| {
+        let mut rig = Rig::new(before, 60, 20).claude();
+        rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+        rig.desk.hide_field_for(1_000_000);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.settle();
+        assert_eq!(rig.desk.field_text(PANE), "fix it");
+        if parked {
+            rig.desk.hide_on(PANE, 1_000_000, false);
+            let reply = rig.finish();
+            assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+            assert_eq!(rig.parked(PANE), 1);
+            rig.desk.show_box();
+            if let Some(word) = draft {
+                rig.desk.press(word);
+                rig.desk.settle();
+                assert_eq!(rig.desk.text(), word);
+            }
+            rig.park();
+            rig.desk.settle();
+        } else {
+            rig.desk.show_box();
+            let reply = rig.finish();
+            assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        }
+        rig.desk.text()
+    };
+    assert_eq!(
+        run("fix", None, false),
+        "fix the final words ",
+        "the box is visible at the end"
+    );
+    assert_eq!(
+        run("fix", None, true),
+        "fix the final words ",
+        "parked while the box holds the draft"
+    );
+    assert_eq!(
+        run("", Some("fix"), true),
+        "fix the final words ",
+        "the draft stands in the box before the release"
+    );
+
+    let mut rig = Rig::new("fix", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    rig.desk.hide_field_for(1_000_000);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "fix it");
+    rig.desk.hide_for(1_000_000);
+    rig.desk.settle();
+    rig.desk.show_box();
+    session.show("fix it now");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "fix fix it now");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "fix the final words ");
+
+    let mut rig = Rig::new("fix it", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    rig.desk.hide_field_for(1_000_000);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "fix it");
+    rig.desk.hide_for(1_000_000);
+    rig.desk.settle();
+    rig.desk.show_box();
+    rig.cancel();
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "fix it", "cancel keeps the box's own copy");
+}
+
+/// `cancel` waits for the box to erase the preview of a dropped parked text
+/// after a later take in the pane replaced its session.
+#[test]
+fn cancel_erases_a_dropped_parked_texts_preview_after_a_later_take() {
+    for later_empty in [false, true] {
+        let mut rig = Rig::new("NOTE", 60, 20).claude();
+        rig.runtime.preview_timing.box_max = Duration::from_secs(20);
+        rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "NOTE fix it");
+        rig.desk.hide_for(1_000_000);
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(rig.parked(PANE), 1);
+        if later_empty {
+            say(&mut rig, "");
+            drop(rig.dictate());
+        } else {
+            let _next = rig.hold();
+        }
+        assert_eq!(rig.parked(PANE), 1);
+        let recorder = silent_recorder();
+        // One look at the hidden box is not the wait: it shows after five.
+        rig.desk.hide_for(5);
+        let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(rig.parked(PANE), 0, "later_empty={later_empty}");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "NOTE", "later_empty={later_empty}");
+    }
+}
+
+/// `cancel` drops a parked text before it answers a toggle recording that is
+/// opening or running, so no parked text goes in after the answer.
+#[test]
+fn cancel_drops_a_parked_text_before_it_answers_a_toggle_recording() {
+    for opening in [false, true] {
+        let mut rig = Rig::new("NOTE", 60, 20).claude();
+        rig.runtime.ptt.toggle = true;
+        say(&mut rig, "parked words");
+        rig.desk.hide_for(1_000_000);
+        assert!(matches!(rig.dictate(), Reply::Ok(_)), "opening={opening}");
+        assert_eq!(rig.parked(PANE), 1, "opening={opening}");
+        rig.desk.settle();
+        let hold = crate::ptt::Hold {
+            target: PANE.to_string(),
+            cwd: None,
+            agent: Some("claude".to_string()),
+            tab: None,
+            began: 0,
+            last_poke: 0,
+            pokes: 1,
+            end_press: None,
+            cancelled: false,
+        };
+        *held(&rig.runtime.hold) = if opening {
+            crate::ptt::HoldState::Opening(hold)
+        } else {
+            crate::ptt::HoldState::Live(hold)
+        };
+        let recorder = silent_recorder();
+        let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+        assert!(
+            matches!(reply, Reply::Ok(_)),
+            "opening={opening}: {reply:?}"
+        );
+        assert_eq!(
+            rig.parked(PANE),
+            0,
+            "opening={opening}: cancel answers after the drop"
+        );
+        assert!(
+            journalled(&rig.journal)
+                .iter()
+                .any(|line| line.starts_with("parked text dropped: pane=w1:p1")),
+            "opening={opening}"
+        );
+        rig.desk.show_box();
+        rig.park_done();
+        assert_eq!(
+            rig.desk.text(),
+            "NOTE",
+            "opening={opening}: the dropped text never goes in"
+        );
+    }
+}
+
+/// A take behind a parked text looks for its place first: it raises no toast
+/// while the box shows, and its own when none shows.
+#[test]
+fn a_take_behind_a_parked_text_toasts_only_when_no_box_shows() {
+    for visible in [true, false] {
+        let mut rig = Rig::new("NOTE", 60, 20).claude();
+        rig.desk.hide_for(1_000_000);
+        say(&mut rig, "first take");
+        assert!(matches!(rig.take(), Reply::Ok(_)));
+        assert_eq!(rig.parked(PANE), 1);
+        if visible {
+            rig.desk.show_box();
+        }
+        say(&mut rig, "second take");
+        let reply = rig.take();
+        assert!(
+            matches!(reply, Reply::Ok(_)),
+            "visible={visible}: {reply:?}"
+        );
+        assert_eq!(rig.parked(PANE), 2, "visible={visible}");
+        let toasts = held(&rig.desk.toasts).clone();
+        assert_eq!(
+            toasts.len(),
+            if visible { 1 } else { 2 },
+            "visible={visible}: {toasts:?}"
+        );
+        if visible {
+            rig.park_done();
+            assert_eq!(rig.desk.text(), "NOTE first take second take ");
+            assert_eq!(rig.parked(PANE), 0);
+        }
+    }
+}
+
+/// Points the rig's herdr at a wrapper script: `guard` runs on every call
+/// before the real script is exec'd, with the desk's directory in `$d`.
+fn wrap_herdr(rig: &Rig, guard: &str) {
+    let dir = rig.desk.dir.clone();
+    let real = dir.join("herdr-real");
+    std::fs::rename(&rig.runtime.herdr_binary, &real).expect("move herdr");
+    let quoted = format!("{dir:?}");
+    let script = format!("#!/bin/sh\nd={quoted}\n{guard}\nexec \"$d/herdr-real\" \"$@\"\n");
+    crate::script_fixture::write_executable(
+        std::path::Path::new(&rig.runtime.herdr_binary),
+        &script,
+    );
+}
+
+/// `cancel` drops a waiting text whose pane the release is reading: the
+/// release holds the pane's lock while it reads, so `cancel` waits there and
+/// drops the text before the box ever shows.
+#[test]
+fn cancel_drops_a_parked_text_whose_pane_is_being_read() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(120);
+    rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    std::fs::write(rig.desk.dir.join("block"), "1").expect("block");
+    wrap_herdr(
+        &rig,
+        "touch \"$d/inread\"\n\
+         i=0\n\
+         while [ -f \"$d/block\" ] && [ \"$i\" -lt 3000 ]; do sleep 0.005; i=$((i + 1)); done",
+    );
+    let recorder = silent_recorder();
+    let lines = journalled(&rig.journal).len();
+    std::thread::scope(|scope| {
+        let dir = &rig.desk.dir;
+        let unblocker = scope.spawn(move || {
+            while !dir.join("inread").exists() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            std::fs::remove_file(dir.join("block")).expect("unblock");
+        });
+        let releasing = scope.spawn(|| rig.park());
+        while !rig.desk.dir.join("inread").exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        releasing.join().expect("release");
+        unblocker.join().expect("unblock");
+    });
+    assert_eq!(
+        rig.parked(PANE),
+        0,
+        "cancel dropped the text whose pane was being read"
+    );
+    let added = journalled(&rig.journal)[lines..].to_vec();
+    assert!(
+        added
+            .iter()
+            .any(|line| line.starts_with("parked text dropped: pane=w1:p1")),
+        "{added:?}"
+    );
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(
+        rig.desk.text(),
+        "NOTE fix it",
+        "the dropped text never goes in"
+    );
+}
+
+/// A preview standing in the input box is still erased by `cancel` after a
+/// take went into a question dialog: the dialog's text field does not make the
+/// box's preview the field's.
+#[test]
+fn cancel_erases_a_box_preview_after_a_take_went_into_a_dialog() {
+    for waiting in [false, true] {
+        let mut rig = Rig::new("NOTE", 60, 20).claude();
+        rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+        rig.runtime.preview_timing.box_max = Duration::from_millis(200);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "NOTE fix it");
+        rig.desk.hide_field_for(1_000_000);
+        if waiting {
+            say(&mut rig, "first text");
+            assert!(matches!(rig.finish(), Reply::Ok(_)));
+            assert_eq!(rig.parked(PANE), 1);
+        }
+        say(&mut rig, "2");
+        let reply = rig.take();
+        assert!(
+            matches!(reply, Reply::Ok(_)),
+            "waiting={waiting}: {reply:?}"
+        );
+        rig.desk.settle();
+        rig.desk.show_box();
+        rig.desk.settle();
+        let recorder = silent_recorder();
+        let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+        assert!(
+            matches!(reply, Reply::Ok(_)),
+            "waiting={waiting}: {reply:?}"
+        );
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "NOTE", "waiting={waiting}");
+    }
+}
+
+/// A preview that went into a question dialog's text field is never erased
+/// from the input box, even when the box later holds the same words: a take
+/// into the box or `cancel` after a tap forgets it instead.
+#[test]
+fn a_field_preview_is_never_erased_from_an_input_box_holding_the_same_words() {
+    for way in ["cancel after a tap", "dictate", "silence"] {
+        let mut rig = Rig::new("", 60, 20).claude();
+        rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+        rig.desk.hide_field_for(1_000_000);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.settle();
+        assert_eq!(rig.desk.field_text(PANE), "fix it");
+        rig.desk.show_box();
+        rig.desk.press("fix it");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text(), "fix it", "{way}");
+        if way == "dictate" {
+            say(&mut rig, FINAL);
+            let reply = rig.take();
+            assert!(matches!(reply, Reply::Ok(_)), "{way}: {reply:?}");
+            rig.desk.settle();
+            assert_eq!(rig.desk.text(), "fix it the final words ", "{way}");
+        } else if way == "silence" {
+            say(&mut rig, "");
+            let reply = rig.take();
+            assert!(matches!(reply, Reply::Ok(_)), "{way}: {reply:?}");
+            rig.desk.settle();
+            assert_eq!(rig.desk.text(), "fix it", "{way}: kept the box's words");
+        } else {
+            let _tap = rig.hold();
+            rig.cancel();
+            rig.desk.settle();
+            assert_eq!(rig.desk.text(), "fix it", "{way}: kept the box's words");
+        }
+    }
+}
+
+/// A take behind a waiting text that finds only a question dialog raises its
+/// toast: its words do not go into that dialog.
+#[test]
+fn a_take_behind_a_parked_text_in_a_dialog_raises_its_toast() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    rig.desk.hide_for(1_000_000);
+    say(&mut rig, "first take");
+    assert!(matches!(rig.take(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    let toasts = held(&rig.desk.toasts).len();
+    rig.desk.hide_field_for(1_000_000);
+    say(&mut rig, "1");
+    let reply = rig.take();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 2);
+    rig.desk.settle();
+    assert_eq!(
+        rig.desk.field_text(PANE),
+        "",
+        "nothing goes into the dialog"
+    );
+    let now = held(&rig.desk.toasts).clone();
+    assert_eq!(now.len(), toasts + 1, "{now:?}");
+    assert!(
+        now.last()
+            .unwrap()
+            .starts_with("Dictation still active: w1:p1"),
+        "{now:?}"
+    );
+}
+
+/// A question dialog's preview survives a pane read that fails for longer
+/// than the probe's wait: the final text replaces the preview in the field
+/// instead of going behind it.
+#[test]
+fn a_dialog_preview_survives_a_failed_read_and_the_final_text_replaces_it() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(100);
+    rig.desk.hide_field_for(1_000_000);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "fix it");
+    rig.desk.vanish_after(0);
+    session.show("fix it now");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "fix it", "nothing sent blind");
+    let lines = journalled(&rig.journal);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("preview not erased:")),
+        "{lines:?}"
+    );
+    std::fs::remove_file(rig.desk.dir.join("reads")).expect("reads back");
+    rig.desk.settle();
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text(PANE), "the final words ");
+}
+
+/// A box that leaves right behind the final erase's backspaces keeps the
+/// preview tracked while the text waits; once the box shows again, the
+/// preview is erased and the text typed behind nothing.
+#[test]
+fn a_box_that_leaves_behind_the_final_erase_keeps_the_preview_tracked() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    let desk = Arc::clone(&rig.desk);
+    rig.desk.policy(move |keys| {
+        if keys.chars().count() > 1 && keys.chars().all(|c| c == DEL) {
+            std::fs::write(desk.dir.join("noinput"), offscreen_draw()).expect("noinput");
+            std::fs::write(desk.dir.join("hide"), "1000000").expect("hide");
+        }
+        Verdict::Take
+    });
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1);
+    assert!(
+        preview_has_text(&rig.runtime, Some(PANE)),
+        "the preview stays tracked while the text waits"
+    );
+    rig.desk.policy(|_| Verdict::Take);
+    rig.desk.show_box();
+    rig.park_done();
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE the final words ");
+}
+
+/// `cancel` looks at every pane whose preview waits for its box until the one
+/// shared wait is up: a box that shows in the second pane while the first
+/// stays hidden is still erased. The test waits out the shared bound, about
+/// one and a half seconds.
+#[test]
+fn cancel_waits_for_every_hidden_box_together() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(1500);
+    rig.runtime.preview_timing.look_poll = Duration::from_millis(10);
+    rig.desk.add_pane("w1:p2", Screen::new("TOP", 60, 20));
+    let first = rig.hold();
+    first.show("fix it");
+    rig.desk.settle();
+    rig.desk.hide_for(1_000_000);
+    say(&mut rig, "first text");
+    assert!(matches!(rig.take(), Reply::Ok(_)));
+    let second = rig.hold_on("w1:p2");
+    second.show("fix it");
+    rig.desk.settle();
+    rig.desk.hide_on("w1:p2", 1_000_000, false);
+    say(&mut rig, "second text");
+    assert!(matches!(rig.take_on("w1:p2"), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    assert_eq!(rig.parked("w1:p2"), 1);
+    rig.desk.show_box_on("w1:p2");
+    wrap_herdr(
+        &rig,
+        "if [ \"$3\" = \"w1:p2\" ]; then\n\
+           if [ -f \"$d/p2show\" ]; then cat \"$d/screen-w1:p2\"; else cat \"$d/noinput-w1:p2\"; fi\n\
+           exit 0\n\
+         fi",
+    );
+    let recorder = silent_recorder();
+    let before = rig.desk.reads();
+    std::thread::scope(|scope| {
+        let dir = rig.desk.dir.clone();
+        let cancelling = scope.spawn(|| answer(&request("cancel", b""), &recorder, &rig.runtime));
+        while rig.desk.reads() == before {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The second pane's box shows while the first stays hidden, and hides
+        // again before the first pane's own wait would have run out.
+        std::fs::write(dir.join("p2show"), "1").expect("p2show");
+        std::thread::sleep(Duration::from_millis(1000));
+        std::fs::remove_file(dir.join("p2show")).expect("p2show gone");
+        let (reply, _) = cancelling.join().expect("cancel");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    });
+    rig.desk.settle();
+    assert_eq!(
+        rig.desk.text_of("w1:p2"),
+        "TOP",
+        "the box that showed during the wait was erased"
+    );
+    rig.desk.show_box();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    assert!(preview_has_text(&rig.runtime, Some(PANE)));
+}
+
+/// `cancel` asks whether a session is still its pane's newest before it
+/// touches the pane: a newer hold's preview typed while `cancel` waits in
+/// another pane stays tracked.
+#[test]
+fn cancel_leaves_a_newer_previews_tracking_after_an_older_dialog_take() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(300);
+    rig.runtime.preview_timing.look_poll = Duration::from_millis(10);
+    rig.desk.add_pane("w1:p2", Screen::new("BASE", 60, 20));
+    let first = rig.hold();
+    first.show("fix it");
+    rig.desk.settle();
+    rig.desk.hide_for(1_000_000);
+    say(&mut rig, "first text");
+    assert!(matches!(rig.take(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    rig.desk.hide_on("w1:p2", 1_000_000, true);
+    let older = rig.hold_on("w1:p2");
+    older.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.field_text("w1:p2"), "fix it");
+    rig.desk.show_box_on("w1:p2");
+    rig.desk.settle();
+    let recorder = silent_recorder();
+    let before = rig.desk.reads();
+    std::thread::scope(|scope| {
+        let cancelling = scope.spawn(|| answer(&request("cancel", b""), &recorder, &rig.runtime));
+        while rig.desk.reads() == before {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let newer = rig.hold_on("w1:p2");
+        newer.show("new words");
+        rig.desk.settle();
+        assert_eq!(rig.desk.text_of("w1:p2"), "BASE new words");
+        let (reply, _) = cancelling.join().expect("cancel");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        newer.show("new words now");
+        rig.desk.settle();
+    });
+    assert_eq!(
+        rig.desk.text_of("w1:p2"),
+        "BASE new words now",
+        "the newer preview stays tracked"
+    );
+}
+
+/// A closed pane raises no toast while the recording runs; the final text
+/// says that the pane is closed.
+#[test]
+fn a_closed_pane_raises_no_toast_while_the_recording_runs() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.desk.close_pane();
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert!(
+        held(&rig.desk.toasts).is_empty(),
+        "{:?}",
+        held(&rig.desk.toasts)
+    );
+    assert!(held(&rig.desk.calls).is_empty(), "{:?}", rig.desk.calls);
+    say(&mut rig, "1");
+    let reply = rig.take();
+    assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+    let toasts = held(&rig.desk.toasts).clone();
+    assert_eq!(toasts.len(), 1, "{toasts:?}");
+    assert!(
+        toasts[0].starts_with("Dictation failed: w1:p1"),
+        "{toasts:?}"
+    );
+}
+
+/// Parking a text writes one journal line naming the pane and the recording.
+#[test]
+fn parked_text_writes_its_journal_line() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "a parked text");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    let take = rig.desk.dir.join("take.wav");
+    let expected = format!(
+        "parked: pane=w1:p1 take={}; the text waits for the input box",
+        take.display()
+    );
+    let lines = journalled(&rig.journal);
+    assert!(lines.iter().any(|line| line == &expected), "{lines:?}");
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE a parked text ");
+}
+
+/// An empty preview answer while a text waits changes nothing: the waiting
+/// preview stays tracked and `cancel` erases it once the box is back.
+#[test]
+fn an_empty_preview_answer_while_a_text_waits_changes_nothing() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(200);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    say(&mut rig, "parked words");
+    assert!(matches!(rig.take(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    let next = rig.hold();
+    next.show("");
+    rig.desk.settle();
+    assert_eq!(
+        rig.desk.text(),
+        "NOTE fix it",
+        "the hidden box is unchanged"
+    );
+    assert!(
+        preview_has_text(&rig.runtime, Some(PANE)),
+        "the waiting preview stays tracked"
+    );
+    let lines = journalled(&rig.journal);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("preview not erased:")),
+        "{lines:?}"
+    );
+    rig.desk.show_box();
+    let recorder = silent_recorder();
+    let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE", "the dropped preview is erased");
+}
+
+/// No erase by count goes into a guarded pane: a preview typed unseen whose
+/// final erase finds no box leaves the person's words alone and waits.
+#[test]
+fn a_final_erase_with_no_box_never_counts_backspaces_into_a_guarded_pane() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.probe_max = Duration::from_millis(200);
+    wrap_herdr(
+        &rig,
+        "n=$(cat \"$d/failcount\" 2>/dev/null || echo 0)\nn=$((n + 1))\n\
+         echo \"$n\" > \"$d/failcount\"\n\
+         if [ \"$n\" -eq 2 ] || [ \"$n\" -eq 5 ]; then exit 1; fi",
+    );
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTEfix it");
+    rig.desk.press(" ok");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTEfix it ok");
+    let calls = held(&rig.desk.calls).len();
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1, "the text waits for the box");
+    assert_eq!(rig.desk.text(), "NOTEfix it ok");
+    let after = held(&rig.desk.calls)[calls..].to_vec();
+    assert!(
+        !after.iter().any(|call| call.contains(DEL)),
+        "no backspace by count went into the guarded pane: {after:?}"
+    );
+}
+
+/// The daemon's own loop types a waiting text once its box shows: `serve`
+/// starts the thread that looks after waiting texts.
+#[test]
+fn serve_types_a_waiting_text_once_the_box_shows() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "a parked text");
+    rig.desk.hide_for(1_000_000);
+    assert!(matches!(rig.dictate(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    rig.desk.show_box();
+    let Rig { runtime, desk, .. } = rig;
+    let address = crate::transport::tests_support::probe_address("serve-parked-text");
+    let stop_address = address.clone();
+    let listener = crate::transport::listen(&address).expect("listen");
+    let served = std::thread::spawn(move || {
+        serve(
+            listener,
+            address,
+            Arc::new(silent_recorder()),
+            Arc::new(runtime),
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while desk.text() != "NOTE a parked text " {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the served daemon typed nothing: {:?}",
+            desk.text()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut client =
+        std::io::BufReader::new(crate::transport::connect(&stop_address).expect("connect"));
+    Request {
+        command: "stop".into(),
+        entrypoint: None,
+        context: vec![],
+    }
+    .write_to(client.get_mut())
+    .expect("write");
+    assert!(matches!(
+        Reply::read_from(&mut client).expect("reply"),
+        Reply::Ok(_)
+    ));
+    served.join().expect("serve ends");
+}
+
+/// A waiting text keeps its recording until it is typed.
+#[test]
+fn a_waiting_text_keeps_its_recording_until_it_is_typed() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    say(&mut rig, "a parked text");
+    rig.desk.hide_for(1_000_000);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    let take = rig.desk.dir.join("take.wav");
+    assert_eq!(rig.parked(PANE), 1);
+    assert!(take.exists(), "the recording is kept while the text waits");
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE a parked text ");
+    assert_eq!(rig.parked(PANE), 0);
+    assert!(!take.exists(), "the recording goes once the text is in");
+}
+
+/// A refused `cancel` drops no waiting text: a toggle recording already in
+/// its pipeline refuses it, and the text still goes in once the box shows.
+#[test]
+fn a_refused_cancel_drops_no_parked_text() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.ptt.toggle = true;
+    say(&mut rig, "parked words");
+    rig.desk.hide_for(1_000_000);
+    assert!(matches!(rig.dictate(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    let hold = crate::ptt::Hold {
+        target: PANE.to_string(),
+        cwd: None,
+        agent: Some("claude".to_string()),
+        tab: None,
+        began: 0,
+        last_poke: 0,
+        pokes: 1,
+        end_press: None,
+        cancelled: false,
+    };
+    *held(&rig.runtime.hold) = crate::ptt::HoldState::Ending(hold);
+    let recorder = silent_recorder();
+    let lines = journalled(&rig.journal).len();
+    let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+    assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 1, "a refused cancel drops nothing");
+    let added = journalled(&rig.journal)[lines..].to_vec();
+    assert!(
+        !added
+            .iter()
+            .any(|line| line.starts_with("parked text dropped:")),
+        "{added:?}"
+    );
+    *held(&rig.runtime.hold) = crate::ptt::HoldState::Idle;
+    rig.desk.show_box();
+    rig.park_done();
+    assert_eq!(rig.desk.text(), "NOTE parked words ");
+    assert_eq!(rig.parked(PANE), 0);
+}
+
+/// `cancel` sends no backspace into a screen that stops showing its box right
+/// after the erase's look: the tracked preview waits for the box.
+#[test]
+fn cancel_sends_no_backspace_into_a_hidden_screen() {
+    let mut rig = Rig::new("NOTE", 60, 20).claude();
+    rig.runtime.preview_timing.box_max = Duration::from_millis(200);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    rig.desk.hide_for(1_000_000);
+    assert!(matches!(rig.finish(), Reply::Ok(_)));
+    assert_eq!(rig.parked(PANE), 1);
+    rig.desk.show_box();
+    let dir = rig.desk.dir.clone();
+    let real = dir.join("herdr-real");
+    std::fs::rename(&rig.runtime.herdr_binary, &real).expect("move herdr");
+    std::fs::write(dir.join("noinput"), offscreen_draw()).expect("noinput");
+    let marker = '\u{b7}';
+    let quoted = format!("{dir:?}");
+    let script = format!(
+        "#!/bin/sh\nd={quoted}\n\
+         \"$d/herdr-real\" \"$@\" > \"$d/out\"\n\
+         st=$?\n\
+         if [ -f \"$d/arm\" ] && grep -q '{marker}' \"$d/out\"; then\n\
+           if [ -f \"$d/seen\" ]; then\n\
+             echo 1000000 > \"$d/hide\"\n\
+             cat \"$d/noinput\"\n\
+             exit 0\n\
+           fi\n\
+           : > \"$d/seen\"\n\
+         fi\n\
+         cat \"$d/out\"\n\
+         exit $st\n"
+    );
+    crate::script_fixture::write_executable(
+        std::path::Path::new(&rig.runtime.herdr_binary),
+        &script,
+    );
+    std::fs::write(dir.join("arm"), "1").expect("arm");
+    let calls = held(&rig.desk.calls).len();
+    let recorder = silent_recorder();
+    let (reply, _) = answer(&request("cancel", b""), &recorder, &rig.runtime);
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.parked(PANE), 0);
+    let after = held(&rig.desk.calls)[calls..].to_vec();
+    assert!(
+        !after.iter().any(|call| call.contains(DEL)),
+        "cancel sent a backspace into a hidden screen: {after:?}"
+    );
+    rig.desk.show_box();
+    assert_eq!(rig.desk.text(), "NOTE fix it\u{b7}");
+    assert!(preview_has_text(&rig.runtime, Some(PANE)));
 }
